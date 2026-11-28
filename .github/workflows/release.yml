@@ -29,20 +29,34 @@ jobs:
         run: |
           $version = "${{ github.event.release.tag_name }}".TrimStart("v")
           "APP_VERSION = `"$version`"" | Out-File -FilePath version_info.py -Encoding utf8
+          "!define PRODUCT_VERSION `"$version`"" | Out-File -FilePath release_version.nsh -Encoding utf8
 
       - name: Build Windows EXE
         run: |
           pyinstaller --noconfirm --clean --onefile --windowed --name DailyFit --icon DailyFit.ico --collect-all winotify --collect-all pystray --collect-all PIL --collect-all nepdate --collect-all nepdate_patro --add-data "DailyFit.ico;." --add-data "DailyFit.png;." --add-data "THIRD_PARTY_NOTICES.md;." --add-data "COPYING.LGPL;." --add-data "PILLOW-LICENSE.txt;." dailyfit.py
 
+      - name: Install free NSIS installer compiler
+        run: choco install nsis --yes --no-progress
+
+      - name: Build per-user Windows setup installer
+        shell: pwsh
+        run: |
+          $candidates = @("${env:ProgramFiles(x86)}\NSIS\makensis.exe", "$env:ProgramFiles\NSIS\makensis.exe")
+          $makensis = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $makensis) { $makensis = (Get-Command makensis.exe -ErrorAction Stop).Source }
+          & $makensis /V2 DailyFit_Setup.nsi
+
       - name: Create SHA-256 checksum
         shell: pwsh
         run: |
-          $hash = (Get-FileHash .\dist\DailyFit.exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  DailyFit.exe" | Out-File .\dist\DailyFit.exe.sha256 -Encoding ascii
+          foreach ($file in @("DailyFit.exe", "DailyFit_Setup.exe")) {
+            $hash = (Get-FileHash ".\dist\$file" -Algorithm SHA256).Hash.ToLower()
+            "$hash  $file" | Out-File ".\dist\$file.sha256" -Encoding ascii
+          }
 
       - name: Attach EXE and checksum to this GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
-          gh release upload "${{ github.event.release.tag_name }}" .\dist\DailyFit.exe .\dist\DailyFit.exe.sha256 --clobber
+          gh release upload "${{ github.event.release.tag_name }}" .\dist\DailyFit.exe .\dist\DailyFit.exe.sha256 .\dist\DailyFit_Setup.exe .\dist\DailyFit_Setup.exe.sha256 --clobber
