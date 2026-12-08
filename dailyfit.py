@@ -31,6 +31,7 @@ from dailyfit_storage import (SCHEMA_VERSION, atomic_copy_file, atomic_save_json
 from dailyfit_study import chapter_progress, parse_mark, study_totals, subject_totals
 from dailyfit_advanced import (blocking_dependencies, completion_rate, csv_flashcards,
                                deadline_risk, due_reviews, exam_countdown,
+                               format_exam_time_12h, parse_exam_time_12h,
                                export_ics, import_ics, parse_closure_csv, parse_flashcards_csv, parse_task_csv,
                                printable_html, priority_matrix, review_interval, schedule_conflicts, task_csv, word_count,
                                workload_by_day, would_create_dependency_cycle)
@@ -44,7 +45,7 @@ except ImportError:
 try:
     from version_info import APP_VERSION
 except Exception:
-    APP_VERSION = "0.1.0"
+    APP_VERSION = "0.5.1"
 
 APP_NAME = "DailyFit"
 NEPALI_MONTHS_EN = {
@@ -96,6 +97,53 @@ def local_calendar_month(year, month):
         })
         ad_day += timedelta(days=1)
     return {"year": int(year), "month": int(month), "days": days}
+
+
+def next_poush_six(today=None):
+    """Return the next Poush 6 in Bikram Sambat and Gregorian calendars."""
+    if NepaliDate is None:
+        return None
+    current = today or date.today()
+    try:
+        bs_today = NepaliDate.from_date(current)
+        bs_year = int(bs_today.year)
+        target = NepaliDate(bs_year, 9, 6).to_date()
+        if target < current:
+            bs_year += 1
+            target = NepaliDate(bs_year, 9, 6).to_date()
+        return bs_year, target
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def default_exam_countdowns():
+    """Seed the requested Second Terminal countdown on the next Poush 6."""
+    upcoming = next_poush_six()
+    if not upcoming:
+        return []
+    bs_year, target = upcoming
+    return [{
+        "id": f"second-terminal-poush-6-{bs_year}",
+        "title": "Second Terminal",
+        "date": target.isoformat(),
+        "exam_time": "",
+        "created_at": "",
+    }]
+
+
+def exam_date_label(date_text):
+    """Display a saved Gregorian exam date as its Bikram Sambat date when possible."""
+    try:
+        exam_day = date.fromisoformat(str(date_text))
+    except (TypeError, ValueError):
+        return str(date_text or "")
+    if NepaliDate is None:
+        return exam_day.isoformat()
+    try:
+        bs = NepaliDate.from_date(exam_day)
+        return f"{bs.day} {NEPALI_MONTHS_EN.get(bs.month, '')} {bs.year}"
+    except (TypeError, ValueError, OverflowError):
+        return exam_day.isoformat()
 USER_HOME = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
 APP_DIR = USER_HOME / "DailyFit"
 APP_DIR.mkdir(parents=True, exist_ok=True)
@@ -254,7 +302,7 @@ DEFAULTS = {
     "calendar_language": "ne",
     "calendar_view_mode": "month",
     "week_starts_monday": False,
-    "time_format": "24h",
+    "time_format": "12h",
     "tasks": [],
     "study_subjects": [],
     "study_chapters": [],
@@ -262,6 +310,7 @@ DEFAULTS = {
     "study_resources": [],
     "study_weekly_goals": {},
     "exam_results": [],
+    "exam_countdowns": default_exam_countdowns(),
     "task_templates": [
         {"title": "Study one topic", "subject": "Study", "priority": "Normal"},
         {"title": "Review class notes", "subject": "Study", "priority": "Normal"},
@@ -323,7 +372,8 @@ DATA_SECTION_LABELS = {
     "counter_history": "Counter change log", "tasks": "Tasks", "task_templates": "Task templates",
     "study_subjects": "Study subjects", "study_chapters": "Chapters and review dates",
     "flashcards": "Flashcards", "study_resources": "Local study resources",
-    "exam_results": "Exam marks", "focus_sessions": "Study sessions", "habits": "Habits",
+    "exam_results": "Exam marks", "exam_countdowns": "Exam countdowns",
+    "focus_sessions": "Study sessions", "habits": "Habits",
     "habit_logs": "Habit history", "calendar_events": "Calendar events", "school_closures": "School closures",
     "notes_entries": "Notes", "daily_goals": "Daily goals", "weekly_goals": "Weekly goals",
     "mood_logs": "Mood check-ins", "reflections": "Reflections", "sleep_logs": "Sleep notes",
@@ -966,6 +1016,10 @@ class DailyFit(tk.Tk):
             self.dashboard_exam_countdown = self.label(clock_inner, "Checking exam dates…", 11, self.theme["fg"], True,
                                                         wraplength=700)
             self.dashboard_exam_countdown.pack(anchor="w", pady=(8, 0))
+            exam_actions = tk.Frame(clock_inner, bg=self.theme["panel"])
+            exam_actions.pack(anchor="w", pady=(8, 0))
+            self.button(exam_actions, "Add exam countdown", self.add_exam_countdown, primary=True).pack(side="left", padx=(0, 6))
+            self.button(exam_actions, "Manage exam countdowns", self.manage_exam_countdowns).pack(side="left")
         else:
             self.dashboard_live_time = None
             self.dashboard_live_date = None
@@ -1102,7 +1156,7 @@ class DailyFit(tk.Tk):
             self.dashboard_card_frames[key].pack(fill="x", pady=6)
 
     def refresh_dashboard_live(self):
-        """Refresh the live local clock and the nearest exam countdown once a second."""
+        """Refresh the local clock and nearest saved or task-based exam countdown once a second."""
         self.dashboard_live_timer = None
         try:
             if self.current_page != "Dashboard" or not self.dashboard_live_time.winfo_exists():
@@ -1114,6 +1168,14 @@ class DailyFit(tk.Tk):
         self.dashboard_live_time.config(text=clock_text)
         self.dashboard_live_date.config(text=now.strftime("%A, %d %B %Y"))
         exams = []
+        for item in DATA.get("exam_countdowns", []):
+            if not isinstance(item, dict):
+                continue
+            countdown = exam_countdown(item.get("date", ""), item.get("exam_time", ""), now)
+            if countdown is None or countdown["started"]:
+                continue
+            exams.append((max(0, countdown["seconds"]), str(item.get("title", "Exam")),
+                          item.get("date", ""), item.get("exam_time", ""), countdown))
         for task in DATA.get("tasks", []):
             if not isinstance(task, dict) or task.get("archived") or task.get("status") == "Done":
                 continue
@@ -1122,27 +1184,267 @@ class DailyFit(tk.Tk):
             countdown = exam_countdown(task.get("due", ""), task.get("exam_time", ""), now)
             if countdown is None or countdown["started"]:
                 continue
-            sort_value = countdown["seconds"] if countdown["has_time"] else countdown["days"] * 86400
-            exams.append((sort_value, task, countdown))
+            exams.append((max(0, countdown["seconds"]), str(task.get("title", "Exam")),
+                          task.get("due", ""), task.get("exam_time", ""), countdown))
         if exams:
-            _sort, task, countdown = min(exams, key=lambda row: (row[0], str(row[1].get("title", "")).casefold()))
-            if countdown["has_time"]:
-                days, hours = divmod(countdown["seconds"], 86400)
-                hours, minutes = divmod(hours, 3600)
-                minutes, seconds = divmod(minutes, 60)
-                timer = f"{days}d {hours:02}h {minutes:02}m {seconds:02}s"
-                lead = "EXAM DAY" if countdown["is_today"] else "NEXT EXAM"
-                self.dashboard_exam_countdown.config(text=f"{lead} · {task.get('title', 'Exam')} · {timer}")
-            elif countdown["is_today"]:
-                self.dashboard_exam_countdown.config(
-                    text=f"EXAM DAY · {task.get('title', 'Exam')} · add a start time in Tasks for a live countdown.")
-            else:
-                plural = "day" if countdown["days"] == 1 else "days"
-                self.dashboard_exam_countdown.config(
-                    text=f"NEXT EXAM · {task.get('title', 'Exam')} · {countdown['days']} {plural} · add a start time in Tasks for hours/minutes/seconds.")
+            _sort, title, exam_date, exam_time, countdown = min(exams, key=lambda row: (row[0], row[1].casefold()))
+            lead = "EXAM DAY" if countdown["is_today"] else "NEXT EXAM"
+            timer = ("Exam day" if countdown["is_today"] and not countdown["has_time"] else
+                     f"{countdown['days']}d {countdown['hours']:02}h {countdown['minutes']:02}m {countdown['remaining_seconds']:02}s")
+            time_label = f" · {format_exam_time_12h(exam_time)}" if exam_time else ""
+            self.dashboard_exam_countdown.config(
+                text=f"{lead} · {title} · {exam_date_label(exam_date)}{time_label} · {timer}")
         else:
-            self.dashboard_exam_countdown.config(text="No upcoming exam dates · add an Exam or Test task with a due date.")
+            self.dashboard_exam_countdown.config(
+                text="No upcoming exams · add an exam countdown or an Exam/Test task with a due date.")
         self.dashboard_live_timer = self.after(1000, self.refresh_dashboard_live)
+
+    def add_exam_countdown(self):
+        self.open_exam_countdown_form()
+
+    def manage_exam_countdowns(self):
+        window = tk.Toplevel(self)
+        window.title("Exam countdowns")
+        window.transient(self)
+        window.geometry("560x390")
+        window.configure(bg=self.theme["bg"])
+        self.label(window, "EXAM COUNTDOWNS", 14, self.theme["accent"], True).pack(anchor="w", padx=16, pady=(14, 8))
+        self.label(window, "Dates use the Bikram Sambat calendar. Optional start times use 12-hour AM/PM.",
+                   9, self.theme["muted"]).pack(anchor="w", padx=16, pady=(0, 8))
+        frame = tk.Frame(window, bg=self.theme["panel"])
+        frame.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+        tree = ttk.Treeview(frame, columns=("date", "time"), show="tree headings", height=9)
+        tree.heading("#0", text="Exam")
+        tree.heading("date", text="BS date")
+        tree.heading("time", text="Start time")
+        tree.column("#0", width=220)
+        tree.column("date", width=170, anchor="center")
+        tree.column("time", width=110, anchor="center")
+        tree_items = {}
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+
+        def refresh():
+            tree_items.clear()
+            for row in tree.get_children():
+                tree.delete(row)
+            for index, item in enumerate(DATA.get("exam_countdowns", [])):
+                if not isinstance(item, dict):
+                    continue
+                exam_time = item.get("exam_time", "")
+                try:
+                    shown_time = format_exam_time_12h(exam_time) if exam_time else "Date only"
+                except ValueError:
+                    shown_time = "Check time"
+                item_id = str(item.get("id") or f"exam-{index}")
+                row_id = item_id
+                suffix = 1
+                while row_id in tree_items:
+                    suffix += 1
+                    row_id = f"{item_id}-{suffix}"
+                tree_items[row_id] = item
+                tree.insert("", "end", iid=row_id,
+                            text=str(item.get("title", "Exam")),
+                            values=(exam_date_label(item.get("date", "")), shown_time))
+            if self.current_page == "Dashboard":
+                self.refresh_dashboard_live()
+
+        def selected():
+            selection = tree.selection()
+            if not selection:
+                return None
+            return tree_items.get(selection[0])
+
+        actions = tk.Frame(window, bg=self.theme["bg"])
+        actions.pack(fill="x", padx=16, pady=(0, 14))
+        self.button(actions, "Add", lambda: self.open_exam_countdown_form(parent=window, on_saved=refresh),
+                    primary=True).pack(side="left", padx=(0, 6))
+
+        def edit_selected():
+            item = selected()
+            if item is None:
+                messagebox.showinfo("Exam countdowns", "Select an exam first.", parent=window)
+                return
+            self.open_exam_countdown_form(item, parent=window, on_saved=refresh)
+
+        def delete_selected():
+            item = selected()
+            if item is None:
+                messagebox.showinfo("Exam countdowns", "Select an exam first.", parent=window)
+                return
+            if not messagebox.askyesno("Delete exam countdown",
+                                       f"Remove the countdown for {item.get('title', 'this exam')}?",
+                                       parent=window):
+                return
+            DATA["exam_countdowns"] = [row for row in DATA.get("exam_countdowns", []) if row is not item]
+            save_data()
+            refresh()
+
+        self.button(actions, "Edit", edit_selected).pack(side="left", padx=3)
+        self.button(actions, "Delete", delete_selected).pack(side="left", padx=3)
+        self.button(actions, "Close", window.destroy).pack(side="right")
+        refresh()
+
+    def open_exam_countdown_form(self, item=None, parent=None, on_saved=None):
+        if NepaliDate is None:
+            messagebox.showerror("Exam countdown", "The offline Nepali calendar package is not available.",
+                                 parent=parent or self)
+            return
+        parent = parent or self
+        window = tk.Toplevel(parent)
+        window.title("Edit exam countdown" if item else "Add exam countdown")
+        window.transient(parent)
+        window.geometry("500x510")
+        window.configure(bg=self.theme["bg"])
+        self.label(window, "EXAM COUNTDOWN", 14, self.theme["accent"], True).pack(anchor="w", padx=18, pady=(16, 4))
+        self.label(window, "Enter the exam date in Bikram Sambat. The countdown runs on this computer.",
+                   9, self.theme["muted"]).pack(anchor="w", padx=18, pady=(0, 12))
+        form = tk.Frame(window, bg=self.theme["panel"])
+        form.pack(fill="both", expand=True, padx=18, pady=(0, 12))
+
+        def field_row(label_text, widget, row):
+            tk.Label(form, text=label_text, bg=self.theme["panel"], fg=self.theme["fg"]).grid(
+                row=row, column=0, sticky="w", padx=10, pady=7)
+            widget.grid(row=row, column=1, sticky="ew", padx=10, pady=7)
+
+        form.grid_columnconfigure(1, weight=1)
+        title_var = tk.StringVar(value=str(item.get("title", "") if item else ""))
+        field_row("Exam name", ttk.Entry(form, textvariable=title_var), 0)
+
+        try:
+            if item:
+                bs_date = NepaliDate.from_date(date.fromisoformat(str(item.get("date", ""))))
+                year, month, day = int(bs_date.year), int(bs_date.month), int(bs_date.day)
+            else:
+                upcoming = next_poush_six()
+                if upcoming:
+                    year, _gregorian = upcoming
+                    month, day = 9, 6
+                else:
+                    bs_today = NepaliDate.from_date(date.today())
+                    year, month, day = int(bs_today.year), int(bs_today.month), int(bs_today.day)
+        except (TypeError, ValueError, OverflowError):
+            bs_today = NepaliDate.from_date(date.today())
+            year, month, day = int(bs_today.year), int(bs_today.month), int(bs_today.day)
+
+        year_var = tk.StringVar(value=str(year))
+        month_names = [NEPALI_MONTHS_EN.get(index, "") for index in range(1, 13)]
+        month_var = tk.StringVar(value=NEPALI_MONTHS_EN.get(month, "Baisakh"))
+        day_var = tk.StringVar(value=str(day))
+        date_fields = tk.Frame(form, bg=self.theme["panel"])
+        year_entry = ttk.Entry(date_fields, textvariable=year_var, width=8)
+        month_combo = ttk.Combobox(date_fields, textvariable=month_var, values=month_names, state="readonly", width=12)
+        day_entry = ttk.Entry(date_fields, textvariable=day_var, width=5)
+        year_entry.pack(side="left")
+        month_combo.pack(side="left", padx=5)
+        day_entry.pack(side="left")
+        field_row("BS year, month, day", date_fields, 1)
+
+        exam_time = str(item.get("exam_time", "") if item else "")
+        time_enabled = tk.BooleanVar(value=bool(exam_time))
+        hour_value, minute_value, meridiem_value = "08", "00", "AM"
+        if exam_time:
+            try:
+                shown_time = format_exam_time_12h(exam_time)
+                parsed_hour, parsed_minute, parsed_meridiem = shown_time.replace(":", " ", 1).split()
+                hour_value, minute_value, meridiem_value = parsed_hour, parsed_minute, parsed_meridiem
+            except (TypeError, ValueError):
+                time_enabled.set(False)
+        hour_var = tk.StringVar(value=hour_value)
+        minute_var = tk.StringVar(value=minute_value)
+        meridiem_var = tk.StringVar(value=meridiem_value)
+        time_row = tk.Frame(form, bg=self.theme["panel"])
+        time_toggle = tk.Checkbutton(time_row, text="Set start time", variable=time_enabled,
+                                     bg=self.theme["panel"], fg=self.theme["fg"], selectcolor=self.theme["panel2"],
+                                     activebackground=self.theme["panel"], activeforeground=self.theme["fg"])
+        time_toggle.pack(side="left", padx=(0, 8))
+        hour_combo = ttk.Combobox(time_row, textvariable=hour_var,
+                                  values=[f"{hour:02d}" for hour in range(1, 13)], state="readonly", width=4)
+        minute_entry = ttk.Entry(time_row, textvariable=minute_var, width=4)
+        meridiem_combo = ttk.Combobox(time_row, textvariable=meridiem_var,
+                                      values=["AM", "PM"], state="readonly", width=5)
+        hour_combo.pack(side="left")
+        tk.Label(time_row, text=":", bg=self.theme["panel"], fg=self.theme["fg"]).pack(side="left")
+        minute_entry.pack(side="left")
+        meridiem_combo.pack(side="left", padx=(5, 0))
+        field_row("Optional exact time", time_row, 2)
+
+        def set_time_controls(*_args):
+            state = "readonly" if time_enabled.get() else "disabled"
+            hour_combo.configure(state=state)
+            meridiem_combo.configure(state=state)
+            minute_entry.configure(state="normal" if time_enabled.get() else "disabled")
+
+        time_enabled.trace_add("write", set_time_controls)
+        set_time_controls()
+        help_text = ("Leave the time unchecked to count down to the start of the exam date.\n"
+                     "Exact times use 12-hour format, such as 8:30 AM or 1:15 PM.")
+        tk.Label(form, text=help_text, justify="left", wraplength=420,
+                 bg=self.theme["panel"], fg=self.theme["muted"]).grid(
+                     row=3, column=0, columnspan=2, sticky="w", padx=10, pady=(8, 14))
+
+        def save_exam():
+            title = title_var.get().strip()
+            if not title:
+                messagebox.showerror("Exam name", "Enter an exam name.", parent=window)
+                return
+            try:
+                bs_year = int(year_var.get().strip())
+                bs_month = next(index for index, name in NEPALI_MONTHS_EN.items()
+                                if name.casefold() == month_var.get().strip().casefold())
+                bs_day = int(day_var.get().strip())
+                exam_date = NepaliDate(bs_year, bs_month, bs_day).to_date()
+            except Exception:
+                messagebox.showerror("Exam date", "Enter a valid Bikram Sambat year, month, and day.", parent=window)
+                return
+            if exam_date < date.today():
+                messagebox.showerror("Exam date", "Choose today or a future date.", parent=window)
+                return
+            stored_time = ""
+            if time_enabled.get():
+                try:
+                    minute = minute_var.get().strip()
+                    if not re.fullmatch(r"\d{2}", minute) or int(minute) > 59:
+                        raise ValueError
+                    stored_time = parse_exam_time_12h(
+                        f"{hour_var.get()}:{minute} {meridiem_var.get()}")
+                except ValueError:
+                    messagebox.showerror("Exam time", "Choose a valid 12-hour time, such as 8:30 AM.", parent=window)
+                    return
+            now_text = datetime.now().isoformat(timespec="seconds")
+            saved = {
+                "id": str(item.get("id") or time.time_ns()) if item else str(time.time_ns()),
+                "title": title[:140], "date": exam_date.isoformat(), "exam_time": stored_time,
+                "created_at": str(item.get("created_at", "") if item else now_text),
+            }
+            records = DATA.setdefault("exam_countdowns", [])
+            if item:
+                for index, old in enumerate(records):
+                    if isinstance(old, dict) and (old is item or (
+                            item.get("id") and old.get("id") == item.get("id"))):
+                        records[index] = saved
+                        break
+                else:
+                    records.append(saved)
+            else:
+                records.append(saved)
+            save_data()
+            window.destroy()
+            if self.current_page == "Dashboard":
+                self.refresh_dashboard_live()
+            if on_saved:
+                on_saved()
+
+        actions = tk.Frame(window, bg=self.theme["bg"])
+        actions.pack(fill="x", padx=18, pady=(0, 16))
+        self.button(actions, "Save countdown", save_exam, primary=True).pack(side="left")
+        self.button(actions, "Cancel", window.destroy).pack(side="right")
+        window.bind("<Escape>", lambda _event: window.destroy())
+        window.grab_set()
+        title_entry = form.grid_slaves(row=0, column=1)[0]
+        title_entry.focus_set()
 
     def refresh_dashboard_periods(self):
         if self.current_page != "Dashboard":
@@ -1645,6 +1947,15 @@ class DailyFit(tk.Tk):
         except ValueError:
             return value
 
+    def display_event_time(self, event):
+        value = str(event.get("time", "") or "")
+        if not value:
+            return "All day"
+        try:
+            return format_exam_time_12h(value) if event.get("exam") else self.display_clock(value)
+        except ValueError:
+            return value
+
     def page_history(self):
         self.label(
             self.page_host,
@@ -1957,6 +2268,10 @@ class DailyFit(tk.Tk):
     def page_study(self):
         self.label(self.page_host, "Track subjects, chapters, exam dates and marks on this computer.",
                    10, self.theme["muted"]).pack(anchor="w", pady=(0, 8))
+        exam_actions = tk.Frame(self.page_host, bg=self.theme["bg"])
+        exam_actions.pack(fill="x", pady=(0, 8))
+        self.button(exam_actions, "Add exam countdown", self.add_exam_countdown, primary=True).pack(side="left", padx=(0, 6))
+        self.button(exam_actions, "Manage exam countdowns", self.manage_exam_countdowns).pack(side="left")
 
         _, subject_card = self.card(self.page_host)
         self.label(subject_card, "SUBJECTS", 9, self.theme["muted"], True).pack(anchor="w")
@@ -2708,16 +3023,20 @@ class DailyFit(tk.Tk):
             due = date.today().isoformat()
         exam_time = ""
         if due and subject.strip().casefold() in {"exam", "test"}:
-            exam_time = simpledialog.askstring("Exam start time", "Optional local start time (HH:MM), or leave blank for a date-only countdown:",
-                                               initialvalue=template.get("exam_time", ""), parent=self)
+            try:
+                initial_exam_time = format_exam_time_12h(template.get("exam_time", "")) if template.get("exam_time") else ""
+            except ValueError:
+                initial_exam_time = ""
+            exam_time = simpledialog.askstring("Exam start time", "Optional local start time in 12-hour format (for example 8:30 AM), or leave blank:",
+                                               initialvalue=initial_exam_time, parent=self)
             if exam_time is None:
                 return
             exam_time = exam_time.strip()
             if exam_time:
                 try:
-                    exam_time = datetime.strptime(exam_time, "%H:%M").strftime("%H:%M")
+                    exam_time = parse_exam_time_12h(exam_time)
                 except ValueError:
-                    messagebox.showerror("Time format", "Use HH:MM, such as 08:30.", parent=self)
+                    messagebox.showerror("Time format", "Use a 12-hour time such as 8:30 AM or 1:15 PM.", parent=self)
                     return
         DATA.setdefault("tasks", []).append({
             "id": str(int(time.time() * 1000)), "title": title.strip()[:140], "due": due,
@@ -2767,7 +3086,10 @@ class DailyFit(tk.Tk):
                 elif days_left is not None and task.get("subject", "").casefold() in {"exam", "test"}:
                     due = "Exam today" if days_left == 0 else f"Exam in {days_left}d"
                     if task.get("exam_time"):
-                        due += " · " + str(task["exam_time"])
+                        try:
+                            due += " · " + format_exam_time_12h(task["exam_time"])
+                        except ValueError:
+                            due += " · " + str(task["exam_time"])
             except ValueError:
                 pass
             risk, _score = deadline_risk(task)
@@ -2921,16 +3243,20 @@ class DailyFit(tk.Tk):
         if str(task.get("subject", "")).casefold() not in {"exam", "test"} or not task.get("due"):
             messagebox.showinfo("Exam countdown", "Select a task with subject Exam or Test and a due date.", parent=self)
             return
-        value = simpledialog.askstring("Exam start time", "Local exam start time (HH:MM), or blank for a date-only count:",
-                                       initialvalue=task.get("exam_time", ""), parent=self)
+        try:
+            initial_time = format_exam_time_12h(task.get("exam_time", "")) if task.get("exam_time") else ""
+        except ValueError:
+            initial_time = ""
+        value = simpledialog.askstring("Exam start time", "Local exam start time in 12-hour format (such as 8:30 AM), or blank:",
+                                       initialvalue=initial_time, parent=self)
         if value is None:
             return
         value = value.strip()
         if value:
             try:
-                value = datetime.strptime(value, "%H:%M").strftime("%H:%M")
+                value = parse_exam_time_12h(value)
             except ValueError:
-                messagebox.showerror("Time format", "Use HH:MM, such as 08:30.", parent=self)
+                messagebox.showerror("Time format", "Use a 12-hour time such as 8:30 AM or 1:15 PM.", parent=self)
                 return
         task["exam_time"] = value
         save_data()
@@ -4812,7 +5138,7 @@ class DailyFit(tk.Tk):
         for offset in range(90):
             day = date.today() + timedelta(days=offset)
             for event in self.events_for_date(day.isoformat()):
-                tree.insert("", "end", values=(day.isoformat(), event.get("time") or "All day",
+                tree.insert("", "end", values=(day.isoformat(), self.display_event_time(event),
                                                   event.get("title", "Event"), event.get("category", "Other")))
         self.button(window, "Save print view…", self.export_calendar_print_view).pack(anchor="e", padx=16, pady=(2, 12))
 
@@ -4821,7 +5147,7 @@ class DailyFit(tk.Tk):
         for offset in range(90):
             day = date.today() + timedelta(days=offset)
             for event in self.events_for_date(day.isoformat()):
-                rows.append((f"{day.isoformat()} · {event.get('time') or 'All day'}",
+                rows.append((f"{day.isoformat()} · {self.display_event_time(event)}",
                              f"{event.get('title', 'Event')} · {event.get('category', 'Other')}"))
         path = filedialog.asksaveasfilename(parent=self, title="Save print-friendly agenda", defaultextension=".html",
                                             filetypes=[("HTML file", "*.html")], initialfile="DailyFit-agenda.html")
@@ -5197,12 +5523,12 @@ class DailyFit(tk.Tk):
         self.label(inner, "CALENDAR AND CLOCK", 9, self.theme["muted"], True).pack(anchor="w")
         pref = tk.Frame(inner, bg=self.theme["panel"])
         pref.pack(fill="x", pady=6)
-        self.time_format_var = tk.StringVar(value=DATA.get("time_format", "24h"))
+        self.time_format_var = tk.StringVar(value=DATA.get("time_format", "12h"))
         self.language_var = tk.StringVar(value=DATA.get("calendar_language", "ne"))
         self.week_start_var = tk.BooleanVar(value=bool(DATA.get("week_starts_monday", False)))
         self.wellness_var = tk.BooleanVar(value=bool(DATA.get("wellness_enabled", True)))
         tk.Label(pref, text="Time", bg=self.theme["panel"], fg=self.theme["fg"]).pack(side="left")
-        ttk.Combobox(pref, textvariable=self.time_format_var, values=["24h", "12h"], state="readonly", width=7).pack(side="left", padx=5)
+        ttk.Combobox(pref, textvariable=self.time_format_var, values=["12h", "24h"], state="readonly", width=7).pack(side="left", padx=5)
         tk.Label(pref, text="Calendar language", bg=self.theme["panel"], fg=self.theme["fg"]).pack(side="left", padx=(10, 0))
         ttk.Combobox(pref, textvariable=self.language_var, values=["ne", "en"], state="readonly", width=7).pack(side="left", padx=5)
         tk.Checkbutton(inner, text="Start calendar weeks on Monday", variable=self.week_start_var,
@@ -5656,7 +5982,7 @@ class DailyFit(tk.Tk):
         except (ValueError, TypeError):
             messagebox.showerror("Study target", "Enter 0 to turn the target off, or a number from 1 to 1440 minutes.", parent=self)
             return
-        DATA["time_format"] = self.time_format_var.get() if self.time_format_var.get() in {"12h", "24h"} else "24h"
+        DATA["time_format"] = self.time_format_var.get() if self.time_format_var.get() in {"12h", "24h"} else "12h"
         DATA["calendar_language"] = self.language_var.get() if self.language_var.get() in {"en", "ne"} else "ne"
         DATA["week_starts_monday"] = bool(self.week_start_var.get())
         DATA["wellness_enabled"] = bool(self.wellness_var.get())

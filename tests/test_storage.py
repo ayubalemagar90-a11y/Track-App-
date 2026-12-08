@@ -110,6 +110,16 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(merged["weekday_schedule"], saved["weekday_schedule"])
         self.assertEqual(merged["activities"], saved["activities"])
 
+    def test_saved_clock_preference_and_empty_exam_list_are_preserved(self):
+        defaults = {"time_format": "12h", "data_schema_version": 5,
+                    "exam_countdowns": [{"id": "default", "title": "Second Terminal",
+                                         "date": "2026-12-21", "exam_time": "", "created_at": ""}]}
+        merged = merge_and_validate(defaults, {
+            "time_format": "24h", "data_schema_version": 4, "exam_countdowns": [],
+        })
+        self.assertEqual(merged["time_format"], "24h")
+        self.assertEqual(merged["exam_countdowns"], [])
+
     def test_nested_dates_and_list_items_are_quarantined(self):
         merged = merge_and_validate({"tasks": [], "calendar_events": [], "calendar_categories": ["Other"]}, {
             "tasks": [{"id": "one", "depends_on": ["two", 7],
@@ -134,6 +144,19 @@ class StorageTests(unittest.TestCase):
         self.assertNotIn("at", merged["reminder_history"][1])
         self.assertEqual(merged["update_history"][1], {"notes": "bad"})
         self.assertEqual(len(merged["recovery_quarantine"]), 2)
+
+    def test_exam_countdowns_keep_valid_bs_converted_dates_and_quarantine_bad_fields(self):
+        merged = merge_and_validate({"exam_countdowns": []}, {
+            "exam_countdowns": [
+                {"id": "terminal", "title": "Second Terminal", "date": "2026-12-21",
+                 "exam_time": "08:30", "created_at": ""},
+                {"id": "bad", "title": "Broken", "date": "2026-12-22", "exam_time": 830},
+            ],
+        })
+        self.assertEqual(len(merged["exam_countdowns"]), 2)
+        self.assertEqual(merged["exam_countdowns"][0]["date"], "2026-12-21")
+        self.assertNotIn("exam_time", merged["exam_countdowns"][1])
+        self.assertEqual(len(merged["recovery_quarantine"]), 1)
 
     def test_integrity_scan_reports_safe_findings_without_mutating_records(self):
         saved = {"tasks": [{"id": "same", "title": "Private title", "due": "not-a-date"},

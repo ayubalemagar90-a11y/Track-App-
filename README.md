@@ -27,6 +27,8 @@ See [FEATURES.md](FEATURES.md) for the existing feature checklist, [ROADMAP-100.
 - Automatic daily backups, manual export/restore, data clearing controls, update notes, and release update checks.
 - Study workspace for subjects, chapter completion, exam dates and marks, subject progress, plus today/7-day/month-to-date study summaries.
 - Live local clock and exam countdown; mouse-wheel, two-finger touchpad, Page Up/Down, and Ctrl+Home/End scrolling.
+- Add, edit, and remove exam countdowns directly; the default Second Terminal countdown follows the next Poush 6, with days, hours, minutes, and seconds.
+- Set optional exam start times in 12-hour AM/PM format. New installs use 12-hour time; existing clock preferences are preserved and remain changeable in Settings.
 - Spaced topic reviews, offline flashcards, weak-topic task drafts, study-session notes, attempt comparisons, and optional focus-to-break prompts.
 - Task risk and dependency tools, priority matrix, capacity what-if preview, and generated weak-topic review tasks.
 - Calendar ICS exchange, school closure CSV import, term dates, print view, and repeating-event skips.

@@ -6,10 +6,12 @@ from dailyfit_advanced import (
     completion_rate,
     due_reviews,
     exam_countdown,
+    format_exam_time_12h,
     export_ics,
     goal_projection,
     import_ics,
     parse_closure_csv,
+    parse_exam_time_12h,
     parse_flashcards_csv,
     parse_task_csv,
     priority_matrix,
@@ -24,15 +26,28 @@ from dailyfit_advanced import (
 
 
 class AdvancedFeatureTests(unittest.TestCase):
-    def test_exam_countdown_has_live_seconds_or_date_only_days(self):
+    def test_exam_countdown_has_live_days_hours_minutes_and_seconds(self):
         now = datetime(2026, 12, 8, 10, 0, 0)
         timed = exam_countdown("2026-12-08", "10:01", now)
         self.assertEqual(timed["seconds"], 60)
         self.assertTrue(timed["is_today"])
         self.assertFalse(timed["started"])
         date_only = exam_countdown("2026-12-10", "", now)
-        self.assertEqual(date_only["days"], 2)
+        self.assertEqual(date_only["seconds"], 38 * 60 * 60)
+        self.assertEqual(date_only["days"], 1)
+        self.assertEqual(date_only["hours"], 14)
+        self.assertEqual(date_only["minutes"], 0)
+        self.assertEqual(date_only["remaining_seconds"], 0)
         self.assertFalse(date_only["has_time"])
+        self.assertFalse(date_only["started"])
+
+    def test_exam_time_input_and_display_use_12_hour_am_pm(self):
+        self.assertEqual(parse_exam_time_12h("8:05 PM"), "20:05")
+        self.assertEqual(parse_exam_time_12h("12:00 AM"), "00:00")
+        self.assertEqual(parse_exam_time_12h("12:00 PM"), "12:00")
+        self.assertEqual(format_exam_time_12h("20:05"), "8:05 PM")
+        with self.assertRaises(ValueError):
+            parse_exam_time_12h("20:05")
 
     def test_review_intervals_adjust_from_how_well_topic_was_remembered(self):
         self.assertEqual(review_interval("Hard", 14), 1)
