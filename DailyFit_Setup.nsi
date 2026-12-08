@@ -4,7 +4,7 @@ Unicode true
 !define PRODUCT_NAME "DailyFit"
 !include /nonfatal "release_version.nsh"
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "0.3.0"
+  !define PRODUCT_VERSION "0.5.0"
 !endif
 !define PRODUCT_PUBLISHER "DailyFit"
 !define PRODUCT_EXE "DailyFit.exe"

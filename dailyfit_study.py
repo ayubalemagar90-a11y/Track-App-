@@ -49,9 +49,17 @@ def study_totals(sessions: dict[str, list[dict[str, Any]]], today: date | None =
     return totals
 
 
-def subject_totals(sessions: dict[str, list[dict[str, Any]]]) -> dict[str, int]:
+def subject_totals(sessions: dict[str, list[dict[str, Any]]], start: date | None = None,
+                   end: date | None = None) -> dict[str, int]:
     totals: dict[str, int] = {}
-    for entries in sessions.values():
+    for raw_day, entries in sessions.items():
+        if start or end:
+            try:
+                session_day = date.fromisoformat(raw_day)
+            except (TypeError, ValueError):
+                continue
+            if start and session_day < start or end and session_day > end:
+                continue
         if not isinstance(entries, list):
             continue
         for entry in entries:
