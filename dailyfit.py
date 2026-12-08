@@ -13,7 +13,6 @@ import json
 import traceback
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,8 +26,14 @@ from pathlib import Path
 from urllib.parse import urlparse
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog, colorchooser
-from dailyfit_storage import atomic_save_json, load_json_with_recovery, merge_and_validate
+from dailyfit_storage import (SCHEMA_VERSION, atomic_copy_file, atomic_save_json, inspect_data_integrity,
+                              load_json_with_recovery, merge_and_validate, prune_daily_backups)
 from dailyfit_study import chapter_progress, parse_mark, study_totals, subject_totals
+from dailyfit_advanced import (blocking_dependencies, completion_rate, csv_flashcards,
+                               deadline_risk, due_reviews, exam_countdown,
+                               export_ics, import_ics, parse_closure_csv, parse_flashcards_csv, parse_task_csv,
+                               printable_html, priority_matrix, review_interval, schedule_conflicts, task_csv, word_count,
+                               workload_by_day, would_create_dependency_cycle)
 
 try:
     from nepdate import NepaliDate
@@ -169,8 +174,8 @@ DEFAULTS = {
     "app_language": "en",
     "calendar_date_mode": "Both",
     "start_page": "Dashboard",
-    "dashboard_widgets": {"counters": True, "timetable": True, "periods": True, "nepali": True, "exams": True},
-    "dashboard_order": ["counters", "timetable", "periods", "exams", "nepali"],
+    "dashboard_widgets": {"live_clock": True, "counters": True, "timetable": True, "periods": True, "nepali": True, "exams": True},
+    "dashboard_order": ["live_clock", "counters", "timetable", "periods", "exams", "nepali"],
     "sidebar_collapsed": False,
     "page_shortcuts": {str(i): page for i, page in enumerate(
         ("Dashboard", "Timetable", "Tasks", "Study", "Habits", "History", "Trainer", "Calendar", "Notes"), 1)},
@@ -253,6 +258,9 @@ DEFAULTS = {
     "tasks": [],
     "study_subjects": [],
     "study_chapters": [],
+    "flashcards": [],
+    "study_resources": [],
+    "study_weekly_goals": {},
     "exam_results": [],
     "task_templates": [
         {"title": "Study one topic", "subject": "Study", "priority": "Normal"},
@@ -263,6 +271,7 @@ DEFAULTS = {
     "habits": [],
     "habit_logs": {},
     "calendar_events": [],
+    "calendar_categories": ["School", "Personal", "Other"],
     "notes_entries": [],
     "daily_goals": [],
     "weekly_goals": [],
@@ -276,15 +285,48 @@ DEFAULTS = {
     "exercise_reminder_enabled": False,
     "exercise_reminder_time": "17:00",
     "focus_sessions": {},
+    "focus_break_enabled": False,
+    "focus_break_length": 5,
+    "focus_sound_enabled": True,
     "focus_length": 25,
     "rest_length": 1,
     "water_reminders_enabled": False,
     "break_reminders_enabled": False,
     "last_wellness_reminder": "",
     "backup_dir": "",
+    "backup_retention_count": 0,
+    "statistics_enabled": True,
+    "daily_study_limit_minutes": 0,
+    "daily_task_capacity_minutes": 0,
+    "task_views": [],
+    "task_categories": ["General", "Study", "Exam", "Test", "Personal"],
+    "habit_goals": {},
+    "habit_reminders": {},
+    "habit_notes": {},
+    "calendar_term_start": "",
+    "calendar_term_end": "",
+    "update_checks_enabled": False,
+    "update_channel": "stable",
+    "update_history": [],
+    "reminder_snoozes": {},
+    "reminder_history": [],
     "window_geometry": "",
     "setup_complete": False,
-    "data_schema_version": 2,
+    "data_schema_version": SCHEMA_VERSION,
+}
+
+DATA_SECTION_LABELS = {
+    "weekday_schedule": "School-day timetable", "home_schedule": "Home-day timetable",
+    "weekend_schedule": "Weekend timetable", "holiday_schedule": "Holiday timetable",
+    "weekday_schedule_overrides": "Weekday timetable changes", "activities": "Counter names",
+    "counter_meta": "Counter details", "counter_goals": "Counter goals", "counts": "Counter history",
+    "counter_history": "Counter change log", "tasks": "Tasks", "task_templates": "Task templates",
+    "study_subjects": "Study subjects", "study_chapters": "Chapters and review dates",
+    "flashcards": "Flashcards", "study_resources": "Local study resources",
+    "exam_results": "Exam marks", "focus_sessions": "Study sessions", "habits": "Habits",
+    "habit_logs": "Habit history", "calendar_events": "Calendar events", "school_closures": "School closures",
+    "notes_entries": "Notes", "daily_goals": "Daily goals", "weekly_goals": "Weekly goals",
+    "mood_logs": "Mood check-ins", "reflections": "Reflections", "sleep_logs": "Sleep notes",
 }
 
 DATA_LOAD_NOTICE = ""
@@ -308,6 +350,15 @@ DATA = load_data()
 
 def save_data():
     atomic_save_json(DATA_FILE, DATA)
+
+def validate_backup_data(raw):
+    """Validate a backup and keep older standalone notes in the notes list."""
+    merged = merge_and_validate(DEFAULTS, raw)
+    if isinstance(raw, dict) and isinstance(raw.get("notes"), str) and raw.get("notes") and not merged.get("notes_entries"):
+        merged["notes_entries"] = [{"id": f"legacy-{time.time_ns()}", "title": "My notes",
+                                    "category": "General", "tags": "", "body": raw["notes"],
+                                    "date": date.today().isoformat(), "pinned": True, "archived": False}]
+    return merged
 
 def parse_schedule(lines, include_duration=False):
     parsed = []
@@ -384,6 +435,9 @@ class DailyFit(tk.Tk):
         self.tray_ready = False
         self._closing_app = False
         self.dashboard_period_timer = None
+        self.dashboard_live_timer = None
+        self._wheel_remainder = 0.0
+        self.safe_mode = "--safe-mode" in sys.argv
         self.current_schedule_type = "weekday_schedule"
         self.schedule_editor = None
         saved_calendar_month = DATA.get("calendar_view_bs", {})
@@ -396,6 +450,7 @@ class DailyFit(tk.Tk):
         self.calendar_view_mode = DATA.get("calendar_view_mode", "month")
         self.reminded = set()
         self.last_update_check = None
+        self.update_timer_id = None
         self.focus_remaining = 0
         self.focus_running = False
         self.last_backup_date = ""
@@ -410,20 +465,33 @@ class DailyFit(tk.Tk):
         self.show_page(start_page if start_page in {"Dashboard", "Timetable", "Tasks", "Study", "Habits", "History", "Trainer", "Calendar", "Notes", "Settings"} else "Dashboard")
         if DATA_LOAD_NOTICE:
             self.after(900, lambda: messagebox.showwarning("DailyFit data update", DATA_LOAD_NOTICE, parent=self))
-        self.after(100, self.start_tray_icon)
-        self.after(5000, self.reminder_tick)
-        self.after(12000, lambda: self.check_for_updates(silent=True, automatic=True))
+        if not self.safe_mode:
+            self.after(100, self.start_tray_icon)
+            self.after(5000, self.reminder_tick)
+            if DATA.get("update_checks_enabled", True):
+                self.after(12000, lambda: self.check_for_updates(silent=True, automatic=True))
+        else:
+            self.after(900, lambda: messagebox.showinfo(
+                "Safe mode", "DailyFit opened in safe mode. Background reminders, tray startup, and update checks are paused for this run.", parent=self))
         if DATA.get("pending_release_notes"):
             self.after(1500, self.show_pending_release_notes)
         if (APP_DIR / "update_failure.txt").exists():
             self.after(1800, self.show_update_failure)
         self.after(2500, self.refresh_calendar_background)
         self.after(8000, self.automatic_backup)
-        self.after(3600000, self.periodic_update_check)
+        if not self.safe_mode and DATA.get("update_checks_enabled", True):
+            self.update_timer_id = self.after(3600000, self.periodic_update_check)
         self.bind_all("<Alt-Left>", lambda _e: self.calendar_keyboard_move(-1), add="+")
         self.bind_all("<Alt-Right>", lambda _e: self.calendar_keyboard_move(1), add="+")
         self.bind_all("<Alt-Home>", lambda _e: self.calendar_today() if self.current_page == "Calendar" else None, add="+")
         self.bind_all("<Control-k>", lambda _e: self.open_quick_actions(), add="+")
+        self.bind_all("<MouseWheel>", self.on_page_mousewheel, add="+")
+        self.bind_all("<Button-4>", lambda event: self.on_page_mousewheel(event, 1), add="+")
+        self.bind_all("<Button-5>", lambda event: self.on_page_mousewheel(event, -1), add="+")
+        self.bind_all("<Prior>", self.on_page_scroll_key, add="+")
+        self.bind_all("<Next>", self.on_page_scroll_key, add="+")
+        self.bind_all("<Control-Home>", self.on_page_scroll_key, add="+")
+        self.bind_all("<Control-End>", self.on_page_scroll_key, add="+")
         for shortcut_index in range(1, 10):
             self.bind_all(f"<Control-Key-{shortcut_index}>", self.handle_page_shortcut, add="+")
         if "--background" in sys.argv:
@@ -595,7 +663,6 @@ class DailyFit(tk.Tk):
         self.page_window = self.page_scroll_canvas.create_window((0, 0), window=self.page_host, anchor="nw")
         self.page_host.bind("<Configure>", lambda _e: self.page_scroll_canvas.configure(scrollregion=self.page_scroll_canvas.bbox("all")))
         self.page_scroll_canvas.bind("<Configure>", lambda event: self.page_scroll_canvas.itemconfigure(self.page_window, width=event.width))
-        self.page_scroll_canvas.bind("<MouseWheel>", lambda event: self.page_scroll_canvas.yview_scroll(-1 * int(event.delta / 120), "units"))
         try:
             style = ttk.Style(self)
             style.theme_use("clam")
@@ -624,6 +691,66 @@ class DailyFit(tk.Tk):
             pass
         self._build_shell()
         self.show_page(self.current_page)
+
+    def _is_inside_page(self, widget):
+        """Return whether a widget belongs to the main scrollable page."""
+        while widget is not None:
+            if widget in {getattr(self, "page_host", None), getattr(self, "page_scroll_canvas", None)}:
+                return True
+            widget = getattr(widget, "master", None)
+        return False
+
+    def on_page_mousewheel(self, event, button_direction=0):
+        """Scroll the page from a mouse wheel or touchpad, even over child controls."""
+        if not self._is_inside_page(getattr(event, "widget", None)):
+            return None
+        if button_direction:
+            units = -3 if button_direction > 0 else 3
+        else:
+            delta = getattr(event, "delta", 0) or 0
+            if not delta:
+                return None
+            # Windows mouse wheels report 120 per notch; touchpads send smaller
+            # deltas, so carry fractions forward instead of dropping them.
+            self._wheel_remainder += (-float(delta) / 120.0) * 3.0
+            units = int(self._wheel_remainder)
+            self._wheel_remainder -= units
+            if not units:
+                return "break"
+
+        widget = getattr(event, "widget", None)
+        while widget is not None and widget is not self.page_host:
+            if widget is not self.page_scroll_canvas and str(widget.winfo_class()) in {"Text", "Treeview", "Listbox"}:
+                try:
+                    first, last = widget.yview()
+                    if first > 0 or last < 1:
+                        widget.yview_scroll(units, "units")
+                        return "break"
+                except (tk.TclError, AttributeError):
+                    pass
+            widget = getattr(widget, "master", None)
+        self.page_scroll_canvas.yview_scroll(units, "units")
+        return "break"
+
+    def on_page_scroll_key(self, event):
+        """Support page scrolling with Page Up/Down and Ctrl+Home/End."""
+        if not self._is_inside_page(self.focus_get()):
+            return None
+        focus = self.focus_get()
+        if focus is not None and str(focus.winfo_class()) in {
+                "Entry", "TEntry", "Text", "TCombobox", "Spinbox", "Treeview", "Listbox"}:
+            return None
+        if event.keysym == "Prior":
+            self.page_scroll_canvas.yview_scroll(-1, "pages")
+        elif event.keysym == "Next":
+            self.page_scroll_canvas.yview_scroll(1, "pages")
+        elif event.keysym == "Home":
+            self.page_scroll_canvas.yview_moveto(0)
+        elif event.keysym == "End":
+            self.page_scroll_canvas.yview_moveto(1)
+        else:
+            return None
+        return "break"
 
     def toggle_sidebar(self):
         self.sidebar_collapsed = not self.sidebar_collapsed
@@ -764,6 +891,12 @@ class DailyFit(tk.Tk):
             except tk.TclError:
                 pass
             self.dashboard_period_timer = None
+        if self.dashboard_live_timer is not None:
+            try:
+                self.after_cancel(self.dashboard_live_timer)
+            except tk.TclError:
+                pass
+            self.dashboard_live_timer = None
         self.current_page = page
         self.header_title.config(text=self.translate(page))
         self.header_date.config(text=self.header_date_text())
@@ -821,6 +954,22 @@ class DailyFit(tk.Tk):
         self.dashboard_cards_host.pack(fill="both", expand=True)
         self.dashboard_card_frames = {}
         dashboard_widgets = DATA.get("dashboard_widgets", DEFAULTS["dashboard_widgets"])
+
+        if dashboard_widgets.get("live_clock", True):
+            clock_frame, clock_inner = self.card(self.dashboard_cards_host)
+            self.dashboard_card_frames["live_clock"] = clock_frame
+            self.label(clock_inner, "LIVE TIME AND EXAM COUNTDOWN", 9, self.theme["muted"], True).pack(anchor="w")
+            self.dashboard_live_time = self.label(clock_inner, "--:--:--", 25, self.theme["accent"], True)
+            self.dashboard_live_time.pack(anchor="w", pady=(3, 0))
+            self.dashboard_live_date = self.label(clock_inner, "", 10, self.theme["muted"])
+            self.dashboard_live_date.pack(anchor="w")
+            self.dashboard_exam_countdown = self.label(clock_inner, "Checking exam dates…", 11, self.theme["fg"], True,
+                                                        wraplength=700)
+            self.dashboard_exam_countdown.pack(anchor="w", pady=(8, 0))
+        else:
+            self.dashboard_live_time = None
+            self.dashboard_live_date = None
+            self.dashboard_exam_countdown = None
 
         if dashboard_widgets.get("counters", True):
             counter_frame, inner = self.card(self.dashboard_cards_host)
@@ -939,6 +1088,7 @@ class DailyFit(tk.Tk):
                            10, self.theme["muted"]).pack(anchor="w", pady=4)
             self.button(inner, "Open Nepali calendar", lambda: self.show_page("Calendar")).pack(anchor="e")
         self.apply_dashboard_order()
+        self.refresh_dashboard_live()
 
     def apply_dashboard_order(self):
         if not hasattr(self, "dashboard_card_frames"):
@@ -950,6 +1100,49 @@ class DailyFit(tk.Tk):
             frame.pack_forget()
         for key in order:
             self.dashboard_card_frames[key].pack(fill="x", pady=6)
+
+    def refresh_dashboard_live(self):
+        """Refresh the live local clock and the nearest exam countdown once a second."""
+        self.dashboard_live_timer = None
+        try:
+            if self.current_page != "Dashboard" or not self.dashboard_live_time.winfo_exists():
+                return
+        except (AttributeError, tk.TclError):
+            return
+        now = datetime.now()
+        clock_text = now.strftime("%I:%M:%S %p").lstrip("0") if DATA.get("time_format") == "12h" else now.strftime("%H:%M:%S")
+        self.dashboard_live_time.config(text=clock_text)
+        self.dashboard_live_date.config(text=now.strftime("%A, %d %B %Y"))
+        exams = []
+        for task in DATA.get("tasks", []):
+            if not isinstance(task, dict) or task.get("archived") or task.get("status") == "Done":
+                continue
+            if str(task.get("subject", "")).casefold() not in {"exam", "test"} or not task.get("due"):
+                continue
+            countdown = exam_countdown(task.get("due", ""), task.get("exam_time", ""), now)
+            if countdown is None or countdown["started"]:
+                continue
+            sort_value = countdown["seconds"] if countdown["has_time"] else countdown["days"] * 86400
+            exams.append((sort_value, task, countdown))
+        if exams:
+            _sort, task, countdown = min(exams, key=lambda row: (row[0], str(row[1].get("title", "")).casefold()))
+            if countdown["has_time"]:
+                days, hours = divmod(countdown["seconds"], 86400)
+                hours, minutes = divmod(hours, 3600)
+                minutes, seconds = divmod(minutes, 60)
+                timer = f"{days}d {hours:02}h {minutes:02}m {seconds:02}s"
+                lead = "EXAM DAY" if countdown["is_today"] else "NEXT EXAM"
+                self.dashboard_exam_countdown.config(text=f"{lead} · {task.get('title', 'Exam')} · {timer}")
+            elif countdown["is_today"]:
+                self.dashboard_exam_countdown.config(
+                    text=f"EXAM DAY · {task.get('title', 'Exam')} · add a start time in Tasks for a live countdown.")
+            else:
+                plural = "day" if countdown["days"] == 1 else "days"
+                self.dashboard_exam_countdown.config(
+                    text=f"NEXT EXAM · {task.get('title', 'Exam')} · {countdown['days']} {plural} · add a start time in Tasks for hours/minutes/seconds.")
+        else:
+            self.dashboard_exam_countdown.config(text="No upcoming exam dates · add an Exam or Test task with a due date.")
+        self.dashboard_live_timer = self.after(1000, self.refresh_dashboard_live)
 
     def refresh_dashboard_periods(self):
         if self.current_page != "Dashboard":
@@ -1702,18 +1895,51 @@ class DailyFit(tk.Tk):
         task_actions.pack(fill="x", pady=2)
         self.button(task_actions, "Add subtask", self.add_subtask).pack(side="left", padx=4)
         self.button(task_actions, "Check subtask", self.toggle_subtask).pack(side="left", padx=4)
+        self.button(task_actions, "Advanced details…", self.edit_task_details).pack(side="left", padx=4)
+        self.button(task_actions, "Set exam time…", self.set_exam_time).pack(side="left", padx=4)
+        self.button(task_actions, "Open local file", self.open_task_file).pack(side="left", padx=4)
+        self.button(task_actions, "Snooze selected reminder…", self.snooze_selected_task).pack(side="left", padx=4)
         self.button(task_actions, "Archive / restore", self.archive_task).pack(side="left", padx=4)
         self.button(task_actions, "Delete", self.delete_task).pack(side="left", padx=4)
-        self.task_tree = ttk.Treeview(self.page_host, columns=("due", "subject", "priority", "repeat", "status", "subtasks"),
+        extra_task_actions = tk.Frame(self.page_host, bg=self.theme["bg"])
+        extra_task_actions.pack(fill="x", pady=(0, 3))
+        self.button(extra_task_actions, "Pin / unpin selected", self.toggle_task_pin).pack(side="left", padx=4)
+        self.button(extra_task_actions, "Skip next repeat", self.toggle_skip_next_repeat).pack(side="left", padx=4)
+        plan_actions = tk.Frame(self.page_host, bg=self.theme["bg"])
+        plan_actions.pack(fill="x", pady=(2, 1))
+        self.button(plan_actions, "Check time conflicts", self.show_task_conflicts).pack(side="left", padx=4)
+        self.button(plan_actions, "Suggest a new date", self.suggest_task_date).pack(side="left", padx=4)
+        self.button(plan_actions, "Priority matrix", self.show_priority_matrix).pack(side="left", padx=4)
+        self.button(plan_actions, "What-if capacity…", self.preview_task_capacity).pack(side="left", padx=4)
+        self.button(plan_actions, "Dependency map", self.show_task_dependency_map).pack(side="left", padx=4)
+        self.button(plan_actions, "Manage categories…", self.manage_task_categories).pack(side="left", padx=4)
+        self.button(plan_actions, "Set daily capacity…", self.set_task_capacity).pack(side="left", padx=4)
+        import_actions = tk.Frame(self.page_host, bg=self.theme["bg"])
+        import_actions.pack(fill="x", pady=(3, 1))
+        self.button(import_actions, "Import tasks from CSV…", self.import_tasks_csv).pack(side="left", padx=4)
+        self.button(import_actions, "Export tasks to CSV…", self.export_tasks_csv).pack(side="left", padx=4)
+        self.button(import_actions, "Save current view…", self.save_task_view).pack(side="left", padx=4)
+        self.saved_view_var = tk.StringVar()
+        self.saved_view_box = ttk.Combobox(import_actions, textvariable=self.saved_view_var,
+                                           values=[item.get("name", "") for item in DATA.get("task_views", [])],
+                                           state="readonly", width=18)
+        self.saved_view_box.pack(side="right", padx=4)
+        self.saved_view_box.bind("<<ComboboxSelected>>", lambda _event: self.load_task_view())
+        self.task_tree = ttk.Treeview(self.page_host, columns=("title", "due", "subject", "priority", "repeat", "status", "subtasks", "project", "risk"),
                                       show="headings", height=12, selectmode="browse")
-        for column, title, width in (("due", "Due date", 100), ("subject", "Subject", 130),
-                                     ("priority", "Priority", 90), ("repeat", "Repeat", 80), ("status", "Status", 110),
-                                     ("subtasks", "Subtasks", 80)):
+        for column, title, width in (("title", "Task", 200), ("due", "Due date", 90), ("subject", "Subject", 90),
+                                     ("priority", "Priority", 75), ("repeat", "Repeat", 65), ("status", "Status", 80),
+                                     ("subtasks", "Subtasks", 65), ("project", "Project", 80), ("risk", "Risk", 65)):
             self.task_tree.heading(column, text=title)
             self.task_tree.column(column, width=width, anchor="w")
         self.task_tree.pack(fill="both", expand=True, pady=6)
         self.task_summary = self.label(self.page_host, "", 9, self.theme["muted"])
         self.task_summary.pack(anchor="w", pady=3)
+        _, planning = self.card(self.page_host)
+        self.label(planning, "SMART PLANNING · ESTIMATED WORKLOAD AND DEADLINE RISK", 9,
+                   self.theme["muted"], True).pack(anchor="w")
+        self.task_planning_label = self.label(planning, "", 9, self.theme["fg"], wraplength=760)
+        self.task_planning_label.pack(anchor="w", pady=(4, 2))
         frame, inner = self.card(self.page_host)
         self.label(inner, "TODAY'S GOALS", 9, self.theme["muted"], True).pack(anchor="w")
         self.goals_frame = tk.Frame(inner, bg=self.theme["panel"])
@@ -1803,6 +2029,7 @@ class DailyFit(tk.Tk):
             self.exam_tree.column(column, width=width, anchor="w")
         self.exam_tree.pack(fill="x", pady=5)
         self.button(exam_card, "Remove selected mark", self.delete_exam_result).pack(anchor="w")
+        self.button(exam_card, "Compare saved attempts…", self.compare_exam_results).pack(anchor="w", pady=(3, 0))
 
         _, report_card = self.card(self.page_host)
         self.label(report_card, "STUDY SUMMARY", 9, self.theme["muted"], True).pack(anchor="w")
@@ -1814,6 +2041,59 @@ class DailyFit(tk.Tk):
                                              highlightthickness=0, takefocus=True)
         self.study_progress_chart.pack(fill="x", pady=(8, 0))
         self.study_progress_chart.bind("<Configure>", lambda _event: self.refresh_study_page(), add="+")
+        self.button(report_card, "Set subject weekly study goal…", self.set_subject_study_goal).pack(anchor="w", pady=(6, 0))
+        self.button(report_card, "Log completed study time…", self.log_manual_study_session).pack(anchor="w", pady=(3, 0))
+
+        _, review_card = self.card(self.page_host)
+        self.label(review_card, "SPACED REVIEW QUEUE", 9, self.theme["muted"], True).pack(anchor="w")
+        self.study_review_summary = self.label(review_card, "", 9, self.theme["muted"])
+        self.study_review_summary.pack(anchor="w", pady=(2, 3))
+        self.study_review_tree = ttk.Treeview(review_card, columns=("subject", "topic", "due", "confidence"),
+                                              show="headings", height=5, selectmode="browse")
+        for column, title, width in (("subject", "Subject", 120), ("topic", "Topic", 300),
+                                     ("due", "Review date", 110), ("confidence", "Confidence", 100)):
+            self.study_review_tree.heading(column, text=title)
+            self.study_review_tree.column(column, width=width, anchor="w")
+        self.study_review_tree.pack(fill="x", pady=4)
+        review_actions = tk.Frame(review_card, bg=self.theme["panel"])
+        review_actions.pack(fill="x")
+        for label, outcome in (("Hard · review tomorrow", "Hard"), ("Okay", "Okay"), ("Easy", "Easy")):
+            self.button(review_actions, label, lambda value=outcome: self.rate_study_chapter(value)).pack(side="left", padx=3)
+        self.button(review_actions, "Make weak-topic tasks…", self.create_weak_topic_tasks).pack(side="left", padx=(10, 3))
+
+        _, flashcard_card = self.card(self.page_host)
+        self.label(flashcard_card, "OFFLINE FLASHCARDS AND QUESTION BANK", 9, self.theme["muted"], True).pack(anchor="w")
+        flashcard_tools = tk.Frame(flashcard_card, bg=self.theme["panel"])
+        flashcard_tools.pack(fill="x", pady=4)
+        self.button(flashcard_tools, "+ Add card", self.add_flashcard, primary=True).pack(side="left", padx=3)
+        self.button(flashcard_tools, "Import CSV…", self.import_flashcards).pack(side="left", padx=3)
+        self.button(flashcard_tools, "Export CSV…", self.export_flashcards).pack(side="left", padx=3)
+        self.flashcard_tree = ttk.Treeview(flashcard_card, columns=("subject", "question", "next_review"),
+                                           show="headings", height=6, selectmode="browse")
+        for column, title, width in (("subject", "Subject", 130), ("question", "Question", 430),
+                                     ("next_review", "Review", 110)):
+            self.flashcard_tree.heading(column, text=title)
+            self.flashcard_tree.column(column, width=width, anchor="w")
+        self.flashcard_tree.pack(fill="x", pady=4)
+        self.flashcard_answer = self.label(flashcard_card, "Select a card and reveal its answer.", 10,
+                                           self.theme["fg"], wraplength=700, bg=self.theme["panel"])
+        self.flashcard_answer.pack(anchor="w", pady=4)
+        card_actions = tk.Frame(flashcard_card, bg=self.theme["panel"])
+        card_actions.pack(fill="x")
+        self.button(card_actions, "Show answer", self.show_flashcard_answer).pack(side="left", padx=3)
+        for label, outcome in (("Again", "Hard"), ("Got it", "Okay"), ("Easy", "Easy")):
+            self.button(card_actions, label, lambda value=outcome: self.rate_flashcard(value)).pack(side="left", padx=3)
+
+        _, resources_card = self.card(self.page_host)
+        self.label(resources_card, "LOCAL STUDY RESOURCES", 9, self.theme["muted"], True).pack(anchor="w")
+        self.study_resource_list = tk.Listbox(resources_card, height=4, exportselection=False,
+                                              bg=self.theme["panel2"], fg=self.theme["fg"], relief="flat")
+        self.study_resource_list.pack(fill="x", pady=4)
+        resource_actions = tk.Frame(resources_card, bg=self.theme["panel"])
+        resource_actions.pack(fill="x")
+        self.button(resource_actions, "Add local resource…", self.add_study_resource).pack(side="left", padx=3)
+        self.button(resource_actions, "Open selected", self.open_study_resource).pack(side="left", padx=3)
+        self.button(resource_actions, "Remove selected", self.remove_study_resource).pack(side="left", padx=3)
         self.refresh_study_page()
 
     def add_study_subject(self):
@@ -1841,6 +2121,8 @@ class DailyFit(tk.Tk):
             return
         DATA.setdefault("study_chapters", []).append({
             "id": str(time.time_ns()), "subject": subject, "title": title, "done": False,
+            "difficulty": "Medium", "confidence": 3, "review_interval": 1,
+            "next_review": (date.today() + timedelta(days=1)).isoformat(),
         })
         self.chapter_title_var.set("")
         save_data()
@@ -1860,6 +2142,9 @@ class DailyFit(tk.Tk):
             messagebox.showinfo("Chapter checklist", "Select a chapter first.", parent=self)
             return
         chapter["done"] = not bool(chapter.get("done"))
+        if chapter["done"] and not chapter.get("next_review"):
+            chapter["review_interval"] = 1
+            chapter["next_review"] = (date.today() + timedelta(days=1)).isoformat()
         save_data()
         self.refresh_study_page()
 
@@ -1907,6 +2192,77 @@ class DailyFit(tk.Tk):
             save_data()
             self.refresh_study_page()
 
+    def compare_exam_results(self):
+        groups = {}
+        for item in DATA.get("exam_results", []):
+            if not isinstance(item, dict):
+                continue
+            try:
+                maximum = float(item.get("maximum", 0))
+                score = float(item.get("score", 0))
+                if maximum <= 0:
+                    continue
+                percent = max(0.0, min(100.0, score / maximum * 100))
+            except (TypeError, ValueError, ZeroDivisionError):
+                continue
+            groups.setdefault(str(item.get("subject") or "General"), []).append((str(item.get("date", "")), item, percent, score, maximum))
+        lines = []
+        for subject in sorted(groups, key=str.casefold):
+            attempts = sorted(groups[subject], key=lambda row: row[0])
+            lines.append(subject)
+            for day, item, percent, score, maximum in attempts:
+                lines.append(f"  {day} · {item.get('title', 'Exam')}: {score:g}/{maximum:g} ({percent:.0f}%)")
+            if len(attempts) > 1:
+                change = attempts[-1][2] - attempts[0][2]
+                lines.append(f"  Change across saved attempts: {change:+.0f} percentage points")
+        if not lines:
+            lines = ["Add exam marks to compare saved attempts by subject."]
+        window = tk.Toplevel(self)
+        window.title("Compare exam attempts")
+        window.geometry("560x420")
+        window.configure(bg=self.theme["bg"])
+        text = tk.Text(window, wrap="word", bg=self.theme["panel"], fg=self.theme["fg"],
+                       relief="flat", padx=14, pady=12)
+        text.pack(fill="both", expand=True, padx=14, pady=14)
+        text.insert("1.0", "\n".join(lines))
+        text.configure(state="disabled")
+        self.button(window, "Close", window.destroy).pack(anchor="e", padx=14, pady=(0, 12))
+
+    def log_manual_study_session(self):
+        subjects = DATA.get("study_subjects", [])
+        subject = simpledialog.askstring("Completed study time", "Subject:",
+                                         initialvalue=subjects[0] if subjects else "General", parent=self)
+        if subject is None or not subject.strip():
+            return
+        minutes = simpledialog.askinteger("Completed study time", "Minutes completed (1–600):",
+                                          minvalue=1, maxvalue=600, parent=self)
+        if minutes is None:
+            return
+        raw_day = simpledialog.askstring("Session date", "Date (YYYY-MM-DD):",
+                                         initialvalue=date.today().isoformat(), parent=self)
+        if raw_day is None:
+            return
+        try:
+            session_day = date.fromisoformat(raw_day.strip()).isoformat()
+            if date.fromisoformat(session_day) > date.today():
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Session date", "Enter a real date as YYYY-MM-DD, today or earlier.", parent=self)
+            return
+        note = simpledialog.askstring("Session note", "Optional note (leave blank if you want):", parent=self)
+        if note is None:
+            return
+        record = {"minutes": minutes, "subject": subject.strip()[:40], "manual": True,
+                  "completed": True, "completed_at": datetime.now().isoformat(timespec="minutes"),
+                  "note": note.strip()[:300]}
+        DATA.setdefault("focus_sessions", {}).setdefault(session_day, []).append(record)
+        if not any(str(item).casefold() == subject.strip().casefold() for item in subjects):
+            DATA.setdefault("study_subjects", []).append(subject.strip()[:40])
+        save_data()
+        self.refresh_study_page()
+        self.refresh_focus_summary()
+        messagebox.showinfo("Study session logged", f"Saved {minutes} minutes for {subject.strip()} on {session_day}.", parent=self)
+
     def refresh_study_page(self):
         if not hasattr(self, "study_chapter_tree") or not self.study_chapter_tree.winfo_exists():
             return
@@ -1943,7 +2299,10 @@ class DailyFit(tk.Tk):
                 self.study_chapter_tree.insert("", "end", iid=iid,
                     values=(chapter.get("subject", ""), chapter.get("title", ""), "Done" if chapter.get("done") else "To do"))
         done, total = chapter_progress(chapters)
-        self.chapter_progress_label.config(text=f"{done} of {total} chapters complete")
+        if DATA.get("statistics_enabled", True):
+            self.chapter_progress_label.config(text=f"{done} of {total} chapters complete")
+        else:
+            self.chapter_progress_label.config(text="Progress summaries are hidden in Settings; your chapter records are saved.")
         exams = sorted(DATA.get("exam_results", []), key=lambda item: str(item.get("date", "")), reverse=True)
         for index, exam in enumerate(exams):
             if isinstance(exam, dict):
@@ -1951,7 +2310,16 @@ class DailyFit(tk.Tk):
                 self.exam_tree.insert("", "end", iid=iid, values=(exam.get("date", ""), exam.get("title", ""),
                     exam.get("subject", ""), f"{exam.get('score', 0):g} / {exam.get('maximum', 0):g}"))
         totals = study_totals(DATA.get("focus_sessions", {}))
-        self.study_report_label.config(text=(f"Today: {totals['today']} min   •   Last 7 days: {totals['week']} min   •   This month: {totals['month']} min"))
+        study_target = self.counter_value(DATA.get("daily_study_limit_minutes", 0))
+        if DATA.get("statistics_enabled", True):
+            report_text = f"Today: {totals['today']} min   •   Last 7 days: {totals['week']} min   •   This month: {totals['month']} min"
+            if study_target:
+                report_text += f"   •   Today's guide: {totals['today']}/{study_target} min"
+        else:
+            report_text = "Progress summaries are hidden in Settings."
+            if study_target:
+                report_text += f" Today's guide: {totals['today']}/{study_target} min."
+        self.study_report_label.config(text=report_text)
         by_subject = subject_totals(DATA.get("focus_sessions", {}))
         chapter_parts = []
         for subject in subjects:
@@ -1966,8 +2334,18 @@ class DailyFit(tk.Tk):
                 avg = sum(float(item.get("score", 0)) / float(item["maximum"]) for item in marks) / len(marks) * 100
                 mark_parts.append(f"{subject}: {avg:.0f}% average")
         report = chapter_parts + study_parts + mark_parts
-        self.study_subject_report.config(text="   •   ".join(report) if report else "Your subject progress will appear here as you add chapters, sessions, and marks.")
+        self.study_subject_report.config(text=("   •   ".join(report) if report else "Your subject progress will appear here as you add chapters, sessions, and marks.")
+                                         if DATA.get("statistics_enabled", True) else "Chapter, study-time, and mark summaries are hidden in Settings.")
+        weekly_targets = DATA.get("study_weekly_goals", {})
+        week_subjects = subject_totals(DATA.get("focus_sessions", {}), date.today() - timedelta(days=6), date.today())
+        goal_parts = [f"{subject}: {week_subjects.get(subject, 0)}/{minutes} min this week"
+                      for subject, minutes in weekly_targets.items() if subject in subjects and int(minutes or 0) > 0]
+        self.study_report_label.config(text=self.study_report_label.cget("text") +
+                                       (("   •   Goals: " + "; ".join(goal_parts)) if goal_parts else ""))
         self.draw_subject_progress(chapters, subjects)
+        self.refresh_study_review_queue()
+        self.refresh_flashcards()
+        self.refresh_study_resources()
 
     def draw_subject_progress(self, chapters, subjects):
         """Draw a small accessible chapter-completion chart without extra packages."""
@@ -1975,6 +2353,11 @@ class DailyFit(tk.Tk):
         if canvas is None or not canvas.winfo_exists():
             return
         canvas.delete("all")
+        if not DATA.get("statistics_enabled", True):
+            canvas.configure(height=28)
+            canvas.create_text(4, 14, text="Progress chart is hidden in Settings.", anchor="w",
+                               fill=self.theme["muted"], font=("Segoe UI", 9))
+            return
         values = [(subject, *chapter_progress(chapters, subject)) for subject in subjects]
         values = [(name, done, total) for name, done, total in values if total]
         if not values:
@@ -1993,6 +2376,268 @@ class DailyFit(tk.Tk):
             canvas.create_rectangle(left, y - 6, left + (right-left) * done / total, y + 6,
                                     outline="", fill=self.theme["accent"])
             canvas.create_text(width - 8, y, text=f"{done}/{total}", anchor="e", fill=self.theme["muted"], font=("Segoe UI", 9))
+
+    def set_subject_study_goal(self):
+        subjects = DATA.get("study_subjects", [])
+        if not subjects:
+            messagebox.showinfo("Study goal", "Add a subject first.", parent=self)
+            return
+        subject = simpledialog.askstring("Subject study goal", "Subject name:\n" + ", ".join(subjects),
+                                         initialvalue=subjects[0], parent=self)
+        if not subject:
+            return
+        subject = next((item for item in subjects if item.casefold() == subject.strip().casefold()), None)
+        if not subject:
+            messagebox.showerror("Study goal", "Choose a subject already in your list.", parent=self)
+            return
+        minutes = simpledialog.askinteger("Weekly study goal", "Target minutes per week (0 removes the goal):",
+                                          minvalue=0, maxvalue=6000, parent=self)
+        if minutes is None:
+            return
+        goals = DATA.setdefault("study_weekly_goals", {})
+        if minutes == 0:
+            goals.pop(subject, None)
+        else:
+            goals[subject] = minutes
+        save_data()
+        self.refresh_study_page()
+
+    def refresh_study_review_queue(self):
+        tree = getattr(self, "study_review_tree", None)
+        if tree is None or not tree.winfo_exists():
+            return
+        for row in tree.get_children():
+            tree.delete(row)
+        due = due_reviews(DATA.get("study_chapters", []))
+        for chapter in due:
+            confidence = chapter.get("confidence", "—")
+            tree.insert("", "end", iid=str(chapter.get("id") or time.time_ns()),
+                        values=(chapter.get("subject", ""), chapter.get("title", ""),
+                                chapter.get("next_review", ""), confidence))
+        if due:
+            self.study_review_summary.config(text=f"{len(due)} topic(s) are due for a local review. Rate how well you remembered each topic to space the next review.")
+        else:
+            self.study_review_summary.config(text="No topics are due today. New chapters enter the review queue tomorrow.")
+
+    def rate_study_chapter(self, outcome):
+        selected = self.study_review_tree.selection() if hasattr(self, "study_review_tree") else ()
+        if not selected:
+            messagebox.showinfo("Review topic", "Select a due topic first.", parent=self)
+            return
+        chapter = next((item for item in DATA.get("study_chapters", []) if str(item.get("id")) == selected[0]), None)
+        if not chapter:
+            return
+        try:
+            interval = review_interval(outcome, chapter.get("review_interval", 0))
+        except ValueError:
+            return
+        confidence = {"Hard": 2, "Okay": 3, "Easy": 5}.get(outcome, 3)
+        chapter.update({"difficulty": "Hard" if outcome == "Hard" else "Easy" if outcome == "Easy" else "Medium",
+                        "confidence": confidence, "last_reviewed": date.today().isoformat(),
+                        "review_interval": interval,
+                        "next_review": (date.today() + timedelta(days=interval)).isoformat()})
+        save_data()
+        self.refresh_study_review_queue()
+        self.refresh_study_page()
+
+    def create_weak_topic_tasks(self):
+        tasks = DATA.setdefault("tasks", [])
+        existing = {str(task.get("study_chapter_id")) for task in tasks
+                    if isinstance(task, dict) and task.get("study_chapter_id")}
+        weak = []
+        for chapter in DATA.get("study_chapters", []):
+            if not isinstance(chapter, dict) or not chapter.get("id"):
+                continue
+            if str(chapter.get("id")) in existing:
+                continue
+            try:
+                confidence = int(chapter.get("confidence", 3))
+            except (TypeError, ValueError):
+                confidence = 3
+            if confidence <= 2 or str(chapter.get("difficulty", "")).casefold() in {"hard", "difficult"}:
+                weak.append(chapter)
+        if not weak:
+            messagebox.showinfo("Weak-topic plan", "No unplanned weak topics were found. Mark confidence as 1–2 or difficulty as Hard in the spaced-review queue first.", parent=self)
+            return
+        preview = "Create one review task for each topic below, due tomorrow?\n\n" + "\n".join(
+            f"• {item.get('subject', 'General')}: {item.get('title', 'Untitled')}" for item in weak[:12])
+        if len(weak) > 12:
+            preview += f"\n…plus {len(weak) - 12} more"
+        preview += "\n\nThis adds tasks only; it does not change marks or chapter status."
+        if not messagebox.askyesno("Weak-topic review plan", preview, parent=self):
+            return
+        try:
+            self.preserve_before_bulk_edit()
+        except OSError as exc:
+            messagebox.showerror("Review tasks not added", f"DailyFit could not create the safety copy: {exc}", parent=self)
+            return
+        due = (date.today() + timedelta(days=1)).isoformat()
+        for chapter in weak:
+            tasks.append({"id": str(time.time_ns()), "title": f"Review: {chapter.get('title', 'Topic')}"[:140],
+                          "due": due, "subject": str(chapter.get("subject") or "Study")[:40],
+                          "priority": "High", "status": "Pending", "estimate_minutes": 20,
+                          "created_at": datetime.now().isoformat(timespec="seconds"),
+                          "study_chapter_id": str(chapter.get("id")), "tags": "Weak topic review",
+                          "subtasks": [], "repeat": "Never", "repeat_spawned": False})
+        save_data()
+        messagebox.showinfo("Weak-topic tasks added", f"Added {len(weak)} review task(s), due {due}.", parent=self)
+        self.show_page("Tasks")
+
+    def add_flashcard(self):
+        question = simpledialog.askstring("New flashcard", "Question:", parent=self)
+        if not question or not question.strip():
+            return
+        answer = simpledialog.askstring("New flashcard", "Answer:", parent=self)
+        if not answer or not answer.strip():
+            return
+        subjects = DATA.get("study_subjects", [])
+        subject = simpledialog.askstring("New flashcard", "Subject (optional):", initialvalue=subjects[0] if subjects else "General", parent=self)
+        if subject is None:
+            return
+        DATA.setdefault("flashcards", []).append({
+            "id": str(time.time_ns()), "subject": subject.strip()[:40] or "General",
+            "question": question.strip()[:500], "answer": answer.strip()[:2000],
+            "difficulty": "Medium", "interval_days": 0, "streak": 0,
+            "last_reviewed": "", "next_review": date.today().isoformat(),
+        })
+        save_data()
+        self.refresh_flashcards()
+
+    def refresh_flashcards(self):
+        tree = getattr(self, "flashcard_tree", None)
+        if tree is None or not tree.winfo_exists():
+            return
+        for row in tree.get_children():
+            tree.delete(row)
+        cards = sorted((item for item in DATA.get("flashcards", []) if isinstance(item, dict)),
+                       key=lambda item: (str(item.get("next_review", "9999")), str(item.get("subject", "")).casefold()))
+        for index, card in enumerate(cards):
+            due = card.get("next_review") or "Due now"
+            tree.insert("", "end", iid=str(card.get("id") or f"card-{index}"),
+                        values=(card.get("subject", ""), str(card.get("question", ""))[:100], due))
+
+    def selected_flashcard(self):
+        selected = self.flashcard_tree.selection() if hasattr(self, "flashcard_tree") else ()
+        if not selected:
+            return None
+        return next((item for item in DATA.get("flashcards", []) if str(item.get("id")) == selected[0]), None)
+
+    def show_flashcard_answer(self):
+        card = self.selected_flashcard()
+        if not card:
+            messagebox.showinfo("Flashcards", "Select a card first.", parent=self)
+            return
+        self.flashcard_answer.config(text=card.get("answer", ""))
+
+    def rate_flashcard(self, outcome):
+        card = self.selected_flashcard()
+        if not card:
+            messagebox.showinfo("Flashcards", "Select a card first.", parent=self)
+            return
+        try:
+            interval = review_interval(outcome, card.get("interval_days", 0))
+        except ValueError:
+            return
+        card.update({"interval_days": interval,
+                     "streak": 0 if outcome == "Hard" else int(card.get("streak", 0) or 0) + 1,
+                     "last_reviewed": date.today().isoformat(),
+                     "next_review": (date.today() + timedelta(days=interval)).isoformat()})
+        self.flashcard_answer.config(text="Card scheduled for " + card["next_review"] + ".")
+        save_data()
+        self.refresh_flashcards()
+
+    def import_flashcards(self):
+        path = filedialog.askopenfilename(parent=self, title="Import question bank", filetypes=[("CSV files", "*.csv")])
+        if not path:
+            return
+        try:
+            cards = parse_flashcards_csv(Path(path).read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeError, ValueError) as exc:
+            messagebox.showerror("Flashcard import failed", str(exc), parent=self)
+            return
+        preview = f"Import {len(cards)} flashcards? Questions and answers stay on this PC."
+        if not messagebox.askyesno("Preview flashcards", preview, parent=self):
+            return
+        try:
+            self.preserve_before_bulk_edit()
+        except OSError as exc:
+            messagebox.showerror("Flashcards not imported", f"DailyFit could not create the safety copy: {exc}", parent=self)
+            return
+        for card in cards:
+            card.update({"id": str(time.time_ns()) + f"-{len(DATA.get('flashcards', []))}",
+                         "interval_days": 0, "streak": 0, "last_reviewed": "",
+                         "next_review": date.today().isoformat()})
+        DATA.setdefault("flashcards", []).extend(cards)
+        save_data()
+        self.refresh_flashcards()
+
+    def export_flashcards(self):
+        path = filedialog.asksaveasfilename(parent=self, title="Export flashcards", defaultextension=".csv",
+                                            filetypes=[("CSV files", "*.csv")], initialfile="DailyFit-flashcards.csv")
+        if not path:
+            return
+        try:
+            Path(path).write_text(csv_flashcards(DATA.get("flashcards", [])), encoding="utf-8-sig", newline="")
+            messagebox.showinfo("Flashcards exported", "Your question bank was saved as a CSV file.", parent=self)
+        except OSError as exc:
+            messagebox.showerror("Flashcard export failed", str(exc), parent=self)
+
+    def add_study_resource(self):
+        subjects = DATA.get("study_subjects", [])
+        subject = simpledialog.askstring("Study resource", "Subject:", initialvalue=subjects[0] if subjects else "General", parent=self)
+        if subject is None or not subject.strip():
+            return
+        title = simpledialog.askstring("Study resource", "Resource name:", parent=self)
+        if not title or not title.strip():
+            return
+        path = filedialog.askopenfilename(parent=self, title="Choose a local study file")
+        if not path:
+            return
+        DATA.setdefault("study_resources", []).append({"id": str(time.time_ns()), "subject": subject.strip()[:40],
+            "title": title.strip()[:100], "path": path[:500], "kind": Path(path).suffix.lower()[:12]})
+        save_data()
+        self.refresh_study_resources()
+
+    def refresh_study_resources(self):
+        listing = getattr(self, "study_resource_list", None)
+        if listing is None or not listing.winfo_exists():
+            return
+        listing.delete(0, "end")
+        for resource in DATA.get("study_resources", []):
+            if isinstance(resource, dict):
+                listing.insert("end", f"{resource.get('subject', 'General')} · {resource.get('title', 'Resource')} · {Path(str(resource.get('path', ''))).name}")
+
+    def open_study_resource(self):
+        listing = getattr(self, "study_resource_list", None)
+        selected = listing.curselection() if listing is not None else ()
+        if not selected:
+            messagebox.showinfo("Study resource", "Select a resource first.", parent=self)
+            return
+        resources = [item for item in DATA.get("study_resources", []) if isinstance(item, dict)]
+        if selected[0] >= len(resources):
+            return
+        path = Path(str(resources[selected[0]].get("path", "")))
+        if not path.is_file():
+            messagebox.showwarning("Resource unavailable", "That local file could not be found. You can remove the stale link and add it again.", parent=self)
+            return
+        try:
+            if sys.platform == "win32":
+                os.startfile(path)
+            else:
+                webbrowser.open(path.resolve().as_uri())
+        except OSError as exc:
+            messagebox.showerror("Could not open resource", str(exc), parent=self)
+
+    def remove_study_resource(self):
+        listing = getattr(self, "study_resource_list", None)
+        selected = listing.curselection() if listing is not None else ()
+        if not selected:
+            return
+        resources = DATA.get("study_resources", [])
+        if 0 <= selected[0] < len(resources):
+            resources.pop(selected[0])
+            save_data()
+            self.refresh_study_resources()
 
     def add_task_from_template(self):
         templates = DATA.get("task_templates", [])
@@ -2027,7 +2672,9 @@ class DailyFit(tk.Tk):
             except ValueError:
                 messagebox.showerror("Date format", "Enter a due date as YYYY-MM-DD.", parent=self)
                 return
-        subject = simpledialog.askstring("Subject", "Subject or category:", initialvalue=template.get("subject", "General"), parent=self)
+        subject_choices = ", ".join(DATA.get("task_categories", DEFAULTS["task_categories"]))
+        subject = simpledialog.askstring("Subject", f"Subject or category (suggestions: {subject_choices}):",
+                                         initialvalue=template.get("subject", "General"), parent=self)
         if subject is None:
             return
         priority = simpledialog.askstring("Priority", "Priority: High, Normal, or Low", initialvalue=template.get("priority", "Normal"), parent=self)
@@ -2059,11 +2706,26 @@ class DailyFit(tk.Tk):
             return
         if repeat != "Never" and not due:
             due = date.today().isoformat()
+        exam_time = ""
+        if due and subject.strip().casefold() in {"exam", "test"}:
+            exam_time = simpledialog.askstring("Exam start time", "Optional local start time (HH:MM), or leave blank for a date-only countdown:",
+                                               initialvalue=template.get("exam_time", ""), parent=self)
+            if exam_time is None:
+                return
+            exam_time = exam_time.strip()
+            if exam_time:
+                try:
+                    exam_time = datetime.strptime(exam_time, "%H:%M").strftime("%H:%M")
+                except ValueError:
+                    messagebox.showerror("Time format", "Use HH:MM, such as 08:30.", parent=self)
+                    return
         DATA.setdefault("tasks", []).append({
             "id": str(int(time.time() * 1000)), "title": title.strip()[:140], "due": due,
             "subject": subject.strip()[:40] or "General", "priority": priority,
             "status": "Pending", "subtasks": [], "tags": tags.strip()[:200], "reminder_time": reminder_time,
             "repeat": repeat, "repeat_spawned": False,
+            "exam_time": exam_time,
+            "created_at": datetime.now().isoformat(timespec="seconds"),
         })
         save_data()
         self.refresh_tasks()
@@ -2083,7 +2745,7 @@ class DailyFit(tk.Tk):
         for row in self.task_tree.get_children():
             self.task_tree.delete(row)
         query = self.task_search_var.get().strip().casefold() if hasattr(self, "task_search_var") else ""
-        tasks = sorted(DATA.get("tasks", []), key=lambda t: (t.get("status") == "Done", t.get("due") or "9999", t.get("priority") != "High", t.get("title", "").casefold()))
+        tasks = sorted(DATA.get("tasks", []), key=lambda t: (not bool(t.get("pinned")), t.get("status") == "Done", t.get("due") or "9999", t.get("priority") != "High", t.get("title", "").casefold()))
         for task in tasks:
             filter_value = self.task_filter_var.get() if hasattr(self, "task_filter_var") else "Open"
             if filter_value == "Archived" and not task.get("archived"):
@@ -2094,7 +2756,7 @@ class DailyFit(tk.Tk):
                 continue
             if filter_value == "Done" and task.get("status") != "Done":
                 continue
-            haystack = " ".join(str(task.get(k, "")) for k in ("title", "subject", "priority", "status", "tags")).casefold()
+            haystack = " ".join(str(task.get(k, "")) for k in ("title", "subject", "priority", "status", "tags", "project", "milestone")).casefold()
             if query and query not in haystack:
                 continue
             due = task.get("due", "")
@@ -2102,23 +2764,120 @@ class DailyFit(tk.Tk):
                 days_left = (date.fromisoformat(due) - date.today()).days if due else None
                 if days_left is not None and days_left < 0 and task.get("status") != "Done":
                     due = f"OVERDUE ({abs(days_left)}d)"
-                elif days_left is not None and task.get("subject", "").casefold() == "exam":
-                    due = "Today" if days_left == 0 else f"Exam in {days_left}d"
+                elif days_left is not None and task.get("subject", "").casefold() in {"exam", "test"}:
+                    due = "Exam today" if days_left == 0 else f"Exam in {days_left}d"
+                    if task.get("exam_time"):
+                        due += " · " + str(task["exam_time"])
             except ValueError:
                 pass
+            risk, _score = deadline_risk(task)
+            repeat_label = task.get("repeat", "Never") + (" · skip next" if task.get("skip_next_repeat") else "")
             self.task_tree.insert("", "end", iid=task.get("id", str(time.time())),
-                                  values=(due, task.get("subject", "General"), task.get("priority", "Normal"),
-                                          task.get("repeat", "Never"), task.get("status", "Pending"),
-                                          f"{sum(bool(s.get('done')) for s in task.get('subtasks', []))}/{len(task.get('subtasks', []))}"))
+                                  values=(("📌 " if task.get("pinned") else "") + str(task.get("title", "Untitled")),
+                                          due, task.get("subject", "General"), task.get("priority", "Normal"),
+                                          repeat_label, task.get("status", "Pending"),
+                                          f"{sum(bool(s.get('done')) for s in task.get('subtasks', []))}/{len(task.get('subtasks', []))}",
+                                          task.get("project", ""), risk))
         pending = sum(task.get("status") != "Done" for task in tasks)
-        self.task_summary.config(text=f"{pending} open • {len(tasks)-pending} complete • Exam subjects show a countdown in the due-date column.")
+        completed_on_time, completed_with_due, on_time_rate = completion_rate(tasks)
+        age_rows = []
+        for task in tasks:
+            if task.get("status") == "Done" or task.get("archived") or not task.get("created_at"):
+                continue
+            try:
+                age_rows.append((date.today() - date.fromisoformat(str(task["created_at"])[:10])).days)
+            except (ValueError, TypeError):
+                continue
+        oldest_age = max(age_rows, default=0)
+        actual_rows = [task for task in tasks if self.counter_value(task.get("actual_minutes", 0)) > 0]
+        actual_total = sum(self.counter_value(task.get("actual_minutes", 0)) for task in actual_rows)
+        estimate_total_done = sum(self.counter_value(task.get("estimate_minutes", 0)) for task in actual_rows)
+        if DATA.get("statistics_enabled", True):
+            summary = (f"{pending} open • {len(tasks)-pending} complete • "
+                       f"{completed_on_time}/{completed_with_due} completed tasks on time ({on_time_rate:.0f}%) • "
+                       f"Oldest open task: {oldest_age}d • Planned vs logged: {estimate_total_done}/{actual_total} min")
+        else:
+            summary = f"{pending} open • {len(tasks)-pending} complete • Progress summaries are hidden in Settings."
+        self.task_summary.config(text=summary)
+        if hasattr(self, "task_planning_label") and self.task_planning_label.winfo_exists():
+            if not DATA.get("statistics_enabled", True):
+                self.task_planning_label.config(text="Workload and deadline statistics are hidden in Settings.")
+                return
+            week = workload_by_day(tasks, days=7)
+            busiest = max(week, key=lambda row: row["minutes"], default={"date": "", "minutes": 0, "tasks": 0})
+            high_risk = [task.get("title", "Untitled") for task in tasks
+                         if deadline_risk(task)[1] >= 65]
+            estimate_total = sum(row["minutes"] for row in week)
+            message = f"Next 7 days: {estimate_total} estimated minutes across due dates. Busiest day: {busiest['date']} ({busiest['minutes']} min, {busiest['tasks']} tasks)."
+            capacity = self.counter_value(DATA.get("daily_task_capacity_minutes", 0))
+            if capacity:
+                message += f" Daily capacity: {capacity} min. " + ("Busiest day is over capacity." if busiest["minutes"] > capacity else "The busiest day is within capacity.")
+            if high_risk:
+                message += " High-risk deadlines: " + ", ".join(high_risk[:3]) + ("…" if len(high_risk) > 3 else "")
+            elif not estimate_total:
+                message += " Add estimates and due dates in Advanced details to improve this forecast."
+            self.task_planning_label.config(text=message)
 
     def set_task_status(self, status):
         task = self.selected_task()
         if not task:
             return
+        if status == "Done":
+            blockers = blocking_dependencies(DATA.get("tasks", []), task)
+            if blockers:
+                messagebox.showwarning("Task is blocked", "Finish these first:\n• " + "\n• ".join(blockers), parent=self)
+                return
+            task["completed_at"] = datetime.now().isoformat(timespec="seconds")
+        else:
+            task.pop("completed_at", None)
         task["status"] = status
         save_data()
+        self.refresh_tasks()
+
+    def snooze_selected_task(self):
+        task = self.selected_task()
+        if not task:
+            messagebox.showinfo("Task reminder", "Select a task first.", parent=self)
+            return
+        task_id = str(task.get("id", ""))
+        if not task_id:
+            messagebox.showerror("Task reminder", "This task has no saved ID, so it cannot be reminded.", parent=self)
+            return
+        minutes = simpledialog.askinteger("Task reminder", "Remind me about this task in how many minutes?",
+                                          initialvalue=30, minvalue=5, maxvalue=240, parent=self)
+        if minutes is None:
+            return
+        reminder_id = f"task_snooze_{task_id}"
+        due_at = datetime.now() + timedelta(minutes=minutes)
+        DATA.setdefault("reminder_snoozes", {})[reminder_id] = due_at.isoformat(timespec="seconds")
+        self.reminded.discard(reminder_id)
+        save_data()
+        messagebox.showinfo("Task reminder set", f"DailyFit will remind you in {minutes} minutes. The reminder stays on this computer.", parent=self)
+
+    def toggle_task_pin(self):
+        task = self.selected_task()
+        if not task:
+            messagebox.showinfo("Pin task", "Select a task first.", parent=self)
+            return
+        task["pinned"] = not bool(task.get("pinned"))
+        save_data()
+        self.refresh_tasks()
+
+    def toggle_skip_next_repeat(self):
+        task = self.selected_task()
+        if not task:
+            messagebox.showinfo("Repeat exception", "Select a task first.", parent=self)
+            return
+        if task.get("repeat") not in {"Daily", "Weekly"}:
+            messagebox.showinfo("Repeat exception", "Choose a Daily or Weekly repeating task first.", parent=self)
+            return
+        if task.get("status") == "Done" or task.get("repeat_spawned"):
+            messagebox.showinfo("Repeat exception", "Choose the next open occurrence to change its repeat.", parent=self)
+            return
+        task["skip_next_repeat"] = not bool(task.get("skip_next_repeat"))
+        save_data()
+        messagebox.showinfo("Repeat exception", "The next repeated occurrence will be skipped." if task["skip_next_repeat"]
+                            else "The next repeated occurrence will be kept.", parent=self)
         self.refresh_tasks()
 
     def toggle_task_done(self):
@@ -2127,22 +2886,313 @@ class DailyFit(tk.Tk):
             return
         if task.get("status") == "Done":
             task["status"] = "Pending"
+            task.pop("completed_at", None)
         else:
+            blockers = blocking_dependencies(DATA.get("tasks", []), task)
+            if blockers:
+                messagebox.showwarning("Task is blocked", "Finish these first:\n• " + "\n• ".join(blockers), parent=self)
+                return
             task["status"] = "Done"
+            task["completed_at"] = datetime.now().isoformat(timespec="seconds")
             repeat = task.get("repeat", "Never")
             if repeat in {"Daily", "Weekly"} and not task.get("repeat_spawned"):
                 try:
                     due = date.fromisoformat(task.get("due") or date.today().isoformat())
                 except ValueError:
                     due = date.today()
-                next_due = due + timedelta(days=1 if repeat == "Daily" else 7)
+                interval = 1 if repeat == "Daily" else 7
+                next_due = due + timedelta(days=interval * (2 if task.get("skip_next_repeat") else 1))
                 next_task = {**task, "id": str(int(time.time() * 1000)), "due": next_due.isoformat(),
                              "status": "Pending", "repeat_spawned": False,
+                             "skip_next_repeat": False,
                              "subtasks": [{**item, "done": False} for item in task.get("subtasks", [])]}
+                next_task.pop("completed_at", None)
+                next_task["created_at"] = datetime.now().isoformat(timespec="seconds")
                 DATA.setdefault("tasks", []).append(next_task)
                 task["repeat_spawned"] = True
         save_data()
         self.refresh_tasks()
+
+    def set_exam_time(self):
+        task = self.selected_task()
+        if not task:
+            messagebox.showinfo("Exam countdown", "Select an Exam or Test task first.", parent=self)
+            return
+        if str(task.get("subject", "")).casefold() not in {"exam", "test"} or not task.get("due"):
+            messagebox.showinfo("Exam countdown", "Select a task with subject Exam or Test and a due date.", parent=self)
+            return
+        value = simpledialog.askstring("Exam start time", "Local exam start time (HH:MM), or blank for a date-only count:",
+                                       initialvalue=task.get("exam_time", ""), parent=self)
+        if value is None:
+            return
+        value = value.strip()
+        if value:
+            try:
+                value = datetime.strptime(value, "%H:%M").strftime("%H:%M")
+            except ValueError:
+                messagebox.showerror("Time format", "Use HH:MM, such as 08:30.", parent=self)
+                return
+        task["exam_time"] = value
+        save_data()
+        self.refresh_tasks()
+        self.show_page("Dashboard")
+
+    def edit_task_details(self):
+        task = self.selected_task()
+        if not task:
+            messagebox.showinfo("Task details", "Select a task first.", parent=self)
+            return
+        window = tk.Toplevel(self)
+        window.title("Advanced task details")
+        window.transient(self)
+        window.geometry("560x620")
+        window.configure(bg=self.theme["bg"])
+        self.label(window, "ADVANCED TASK DETAILS", 14, self.theme["accent"], True).pack(anchor="w", padx=18, pady=(16, 8))
+        variables = {}
+        form = tk.Frame(window, bg=self.theme["bg"])
+        form.pack(fill="x", padx=18)
+        fields = (("project", "Project / workspace", 80), ("milestone", "Milestone", 80),
+                  ("estimate_minutes", "Estimated minutes (0–600)", 4),
+                  ("actual_minutes", "Actual minutes (0–600)", 4),
+                  ("scheduled_start", "Planned start time (HH:MM)", 5),
+                  ("duration_minutes", "Planned duration (minutes)", 4),
+                  ("file_link", "Optional local file path", 260))
+        for row_index, (key, title, _limit) in enumerate(fields):
+            self.label(form, title, 9, self.theme["muted"]).grid(row=row_index, column=0, sticky="w", pady=3)
+            variables[key] = tk.StringVar(value=str(task.get(key, "")))
+            tk.Entry(form, textvariable=variables[key], width=42, bg=self.theme["panel2"], fg=self.theme["fg"],
+                     insertbackground=self.theme["fg"], relief="flat").grid(row=row_index, column=1, sticky="ew", padx=8, pady=3, ipady=4)
+        self.label(window, "Depends on (select tasks that must finish first)", 9, self.theme["muted"]).pack(anchor="w", padx=18, pady=(12, 3))
+        dependency_box = tk.Listbox(window, selectmode="extended", height=10, exportselection=False,
+                                    bg=self.theme["panel2"], fg=self.theme["fg"], relief="flat")
+        dependency_box.pack(fill="both", expand=True, padx=18)
+        dependency_tasks = [row for row in DATA.get("tasks", []) if row is not task and row.get("id") and not row.get("archived")]
+        for index, row in enumerate(dependency_tasks):
+            dependency_box.insert("end", f"{row.get('title', 'Untitled')} · {row.get('due') or 'no date'}")
+            if str(row.get("id")) in {str(value) for value in task.get("depends_on", [])}:
+                dependency_box.selection_set(index)
+
+        def save_details():
+            values = {key: variable.get().strip() for key, variable in variables.items()}
+            try:
+                estimate = int(values["estimate_minutes"] or 0)
+                actual = int(values["actual_minutes"] or 0)
+                duration = int(values["duration_minutes"] or 0)
+                if not 0 <= estimate <= 600 or not 0 <= actual <= 600 or not 0 <= duration <= 1440:
+                    raise ValueError
+                start_time = values["scheduled_start"]
+                if start_time:
+                    start_time = datetime.strptime(start_time, "%H:%M").strftime("%H:%M")
+            except (ValueError, TypeError, OverflowError):
+                messagebox.showerror("Check task details", "Enter whole minutes within the shown limits and a valid HH:MM time.", parent=window)
+                return
+            selected_ids = [dependency_tasks[index].get("id") for index in dependency_box.curselection()]
+            if would_create_dependency_cycle(DATA.get("tasks", []), str(task.get("id")), selected_ids):
+                messagebox.showerror("Task dependency", "That selection would create a dependency loop.", parent=window)
+                return
+            task.update({"project": values["project"][:80], "milestone": values["milestone"][:80],
+                         "estimate_minutes": estimate, "actual_minutes": actual,
+                         "scheduled_start": start_time, "duration_minutes": duration,
+                         "file_link": values["file_link"][:260], "depends_on": selected_ids})
+            save_data()
+            window.destroy()
+            self.refresh_tasks()
+
+        actions = tk.Frame(window, bg=self.theme["bg"])
+        actions.pack(fill="x", padx=18, pady=14)
+        self.button(actions, "Save details", save_details, primary=True).pack(side="left")
+        self.button(actions, "Cancel", window.destroy).pack(side="right")
+
+    def import_tasks_csv(self):
+        path = filedialog.askopenfilename(parent=self, title="Import tasks from CSV", filetypes=[("CSV files", "*.csv")])
+        if not path:
+            return
+        try:
+            incoming = parse_task_csv(Path(path).read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, UnicodeError) as exc:
+            messagebox.showerror("Task import failed", str(exc), parent=self)
+            return
+        preview = "Import " + str(len(incoming)) + " tasks?\n\n" + "\n".join(item["title"] for item in incoming[:8])
+        if len(incoming) > 8:
+            preview += "\n…"
+        if not messagebox.askyesno("Preview task import", preview, parent=self):
+            return
+        try:
+            self.preserve_before_bulk_edit()
+        except OSError as exc:
+            messagebox.showerror("Tasks not imported", f"DailyFit could not create the safety copy: {exc}", parent=self)
+            return
+        for item in incoming:
+            item["id"] = str(time.time_ns()) + f"-{len(DATA.get('tasks', []))}"
+        DATA.setdefault("tasks", []).extend(incoming)
+        save_data()
+        self.refresh_tasks()
+
+    def export_tasks_csv(self):
+        path = filedialog.asksaveasfilename(parent=self, title="Export tasks", defaultextension=".csv",
+                                            filetypes=[("CSV files", "*.csv")], initialfile="DailyFit-tasks.csv")
+        if not path:
+            return
+        try:
+            Path(path).write_text(task_csv(DATA.get("tasks", [])), encoding="utf-8-sig", newline="")
+            messagebox.showinfo("Tasks exported", "Task titles, dates, priorities, projects, and estimates were saved as CSV.", parent=self)
+        except OSError as exc:
+            messagebox.showerror("Task export failed", str(exc), parent=self)
+
+    def save_task_view(self):
+        name = simpledialog.askstring("Save task view", "Name this view:", parent=self)
+        if not name or not name.strip():
+            return
+        name = name.strip()[:40]
+        views = DATA.setdefault("task_views", [])
+        saved = next((view for view in views if view.get("name", "").casefold() == name.casefold()), None)
+        record = {"name": name, "filter": self.task_filter_var.get(), "query": self.task_search_var.get()[:100]}
+        if saved:
+            saved.update(record)
+        else:
+            views.append(record)
+        save_data()
+        self.saved_view_box.configure(values=[item.get("name", "") for item in views])
+        self.saved_view_var.set(name)
+
+    def load_task_view(self):
+        name = self.saved_view_var.get()
+        view = next((item for item in DATA.get("task_views", []) if item.get("name") == name), None)
+        if not view:
+            return
+        if view.get("filter") in {"All", "Open", "Done", "Archived"}:
+            self.task_filter_var.set(view["filter"])
+        self.task_search_var.set(str(view.get("query", ""))[:100])
+
+    def set_task_capacity(self):
+        current = self.counter_value(DATA.get("daily_task_capacity_minutes", 0))
+        value = simpledialog.askinteger("Daily task capacity", "Optional estimated task minutes per day (0 disables the limit):",
+                                        initialvalue=current, minvalue=0, maxvalue=1440, parent=self)
+        if value is None:
+            return
+        DATA["daily_task_capacity_minutes"] = value
+        save_data()
+        self.refresh_tasks()
+
+    def manage_task_categories(self):
+        current = ", ".join(DATA.get("task_categories", DEFAULTS["task_categories"]))
+        value = simpledialog.askstring("Task categories", "Category suggestions separated by commas:",
+                                       initialvalue=current, parent=self)
+        if value is None:
+            return
+        categories = list(dict.fromkeys(part.strip()[:40] for part in value.split(",") if part.strip()))
+        if not categories:
+            messagebox.showerror("Task categories", "Keep at least one category suggestion.", parent=self)
+            return
+        DATA["task_categories"] = categories[:30]
+        save_data()
+
+    def show_priority_matrix(self):
+        groups = priority_matrix(DATA.get("tasks", []))
+        details = []
+        for title, tasks in groups.items():
+            details.append(title + ("\n" + "\n".join(
+                f"• {task.get('title', 'Untitled')} · {task.get('due') or 'no due date'}" for task in tasks[:12])
+                if tasks else "\n• No tasks"))
+        messagebox.showinfo("Task priority matrix", "\n\n".join(details), parent=self)
+
+    def preview_task_capacity(self):
+        current = self.counter_value(DATA.get("daily_task_capacity_minutes", 0))
+        value = simpledialog.askinteger("What-if task capacity", "Try a daily capacity in minutes. This preview will not save or move tasks:",
+                                        initialvalue=current or 120, minvalue=0, maxvalue=1440, parent=self)
+        if value is None:
+            return
+        week = workload_by_day(DATA.get("tasks", []), start=date.today(), days=7)
+        if value == 0:
+            text = "No capacity limit was applied.\n\n" + "\n".join(
+                f"{row['date']}: {row['minutes']} estimated minutes across {row['tasks']} task(s)" for row in week)
+        else:
+            over = [row for row in week if row["minutes"] > value]
+            if over:
+                text = (f"With a {value}-minute daily capacity, {len(over)} of the next 7 days would be over capacity.\n\n" +
+                        "\n".join(f"{row['date']}: {row['minutes']} / {value} min" for row in over))
+            else:
+                text = (f"With a {value}-minute daily capacity, all seven days fit.\n\n" +
+                        "\n".join(f"{row['date']}: {row['minutes']} / {value} min" for row in week))
+        messagebox.showinfo("Capacity preview", text, parent=self)
+
+    def show_task_conflicts(self):
+        blocks = [{"date": task.get("due"), "start": task.get("scheduled_start"),
+                   "duration_minutes": task.get("duration_minutes", 0), "title": task.get("title", "Untitled")}
+                  for task in DATA.get("tasks", []) if isinstance(task, dict) and not task.get("archived")]
+        conflicts = schedule_conflicts(blocks)
+        if conflicts:
+            messagebox.showwarning("Planned time conflicts", "These planned task blocks overlap:\n\n" +
+                                   "\n".join(f"• {left} overlaps {right}" for left, right in conflicts[:20]), parent=self)
+        else:
+            messagebox.showinfo("Planned time conflicts", "No overlaps were found among task blocks with a due date, start time, and duration. Add those in Advanced details to check them.", parent=self)
+
+    def suggest_task_date(self):
+        task = self.selected_task()
+        if not task:
+            messagebox.showinfo("Suggest a date", "Select an open task first.", parent=self)
+            return
+        if task.get("status") == "Done" or task.get("archived"):
+            return
+        start = date.today() + timedelta(days=1)
+        forecast = workload_by_day(DATA.get("tasks", []), start=start, days=7)
+        estimate = self.counter_value(task.get("estimate_minutes", 0))
+        capacity = self.counter_value(DATA.get("daily_task_capacity_minutes", 0))
+        available = [row for row in forecast if not capacity or row["minutes"] + estimate <= capacity]
+        if not available:
+            available = forecast
+        suggestion = min(available, key=lambda row: (row["minutes"], row["tasks"], row["date"]))
+        if messagebox.askyesno("Suggested task date", f"{suggestion['date']} currently has the lightest estimated workload ({suggestion['minutes']} minutes). Move ‘{task.get('title', 'task')}’ to that date?", parent=self):
+            task["due"] = suggestion["date"]
+            task["repeat_spawned"] = False
+            save_data()
+            self.refresh_tasks()
+
+    def show_task_dependency_map(self):
+        window = tk.Toplevel(self)
+        window.title("Task dependency map")
+        window.transient(self)
+        window.geometry("620x460")
+        window.configure(bg=self.theme["bg"])
+        self.label(window, "TASK DEPENDENCIES", 13, self.theme["accent"], True).pack(anchor="w", padx=16, pady=(14, 6))
+        tree = ttk.Treeview(window, columns=("task", "depends", "state"), show="headings", height=15)
+        for column, title, width in (("task", "Task", 250), ("depends", "Must finish first", 250), ("state", "State", 90)):
+            tree.heading(column, text=title)
+            tree.column(column, width=width, anchor="w")
+        tree.pack(fill="both", expand=True, padx=16, pady=6)
+        by_id = {str(item.get("id")): item for item in DATA.get("tasks", []) if isinstance(item, dict) and item.get("id")}
+        rows = 0
+        for task in DATA.get("tasks", []):
+            if not isinstance(task, dict) or task.get("archived"):
+                continue
+            dependencies = [by_id.get(str(key)) for key in task.get("depends_on", [])]
+            dependencies = [item for item in dependencies if item]
+            if not dependencies:
+                continue
+            for dependency in dependencies:
+                tree.insert("", "end", values=(task.get("title", "Untitled"), dependency.get("title", "Untitled"),
+                                                 dependency.get("status", "Pending")))
+                rows += 1
+        if not rows:
+            tree.insert("", "end", values=("No task dependencies saved yet.", "Use Advanced details…", ""))
+        self.button(window, "Close", window.destroy).pack(anchor="e", padx=16, pady=(2, 12))
+
+    def open_task_file(self):
+        task = self.selected_task()
+        if not task or not task.get("file_link"):
+            messagebox.showinfo("Task file", "Select a task and add a local file path in Advanced details… first.", parent=self)
+            return
+        path = Path(str(task.get("file_link", "")))
+        if not path.is_file():
+            messagebox.showwarning("Task file unavailable", "The saved local file path does not exist anymore.", parent=self)
+            return
+        try:
+            if sys.platform == "win32":
+                os.startfile(path)
+            else:
+                webbrowser.open(path.resolve().as_uri())
+        except OSError as exc:
+            messagebox.showerror("Could not open task file", str(exc), parent=self)
 
     def add_subtask(self):
         task = self.selected_task()
@@ -2151,7 +3201,17 @@ class DailyFit(tk.Tk):
         text = simpledialog.askstring("Add subtask", "Subtask name:", parent=self)
         if not text or not text.strip():
             return
-        task.setdefault("subtasks", []).append({"title": text.strip()[:100], "done": False})
+        due = simpledialog.askstring("Subtask due date", "Optional date (YYYY-MM-DD), or leave blank:", parent=self)
+        if due is None:
+            return
+        due = due.strip()
+        if due:
+            try:
+                due = date.fromisoformat(due).isoformat()
+            except ValueError:
+                messagebox.showerror("Date format", "Use YYYY-MM-DD or leave the date blank.", parent=self)
+                return
+        task.setdefault("subtasks", []).append({"title": text.strip()[:100], "done": False, "due": due})
         save_data()
         messagebox.showinfo("Subtask saved", f"Added under: {task['title']}", parent=self)
 
@@ -2247,17 +3307,27 @@ class DailyFit(tk.Tk):
         bar.pack(fill="x", pady=5)
         self.button(bar, "+ Add habit", self.add_habit, primary=True).pack(side="left")
         self.button(bar, "Pause / resume", self.toggle_habit_pause).pack(side="left", padx=4)
+        self.button(bar, "Set weekly target…", self.set_habit_goal).pack(side="left", padx=4)
+        self.button(bar, "Set reminder…", self.set_habit_reminder).pack(side="left", padx=4)
+        self.button(bar, "Today's note", self.show_habit_note).pack(side="left", padx=4)
         self.button(bar, "Delete", self.delete_habit).pack(side="left", padx=4)
-        self.habit_tree = ttk.Treeview(self.page_host, columns=("days", "streak", "week", "state"),
+        self.habit_tree = ttk.Treeview(self.page_host, columns=("days", "streak", "week", "target", "state"),
                                        show="headings", height=16, selectmode="browse")
         for column, title, width in (("days", "Repeat days", 180), ("streak", "Current streak", 110),
-                                     ("week", "Last 7 days", 110), ("state", "State", 100)):
+                                     ("week", "Last 7 days", 110), ("target", "Weekly target", 110),
+                                     ("state", "State", 100)):
             self.habit_tree.heading(column, text=title)
             self.habit_tree.column(column, width=width, anchor="w")
         self.habit_tree.pack(fill="both", expand=True, pady=6)
         self.button(self.page_host, "Mark selected habit done today", self.mark_habit_today).pack(anchor="w")
         self.habit_summary = self.label(self.page_host, "", 9, self.theme["muted"])
         self.habit_summary.pack(anchor="w", pady=6)
+        self.label(self.page_host, "HABIT HISTORY · LAST 12 WEEKS", 9, self.theme["muted"], True).pack(anchor="w", pady=(8, 2))
+        self.habit_heatmap = tk.Canvas(self.page_host, height=112, bg=self.theme["panel"],
+                                       highlightthickness=0, takefocus=True)
+        self.habit_heatmap.pack(fill="x", pady=(0, 3))
+        self.habit_heatmap_summary = self.label(self.page_host, "", 9, self.theme["muted"])
+        self.habit_heatmap_summary.pack(anchor="w")
         self.refresh_habits()
 
     def add_habit(self):
@@ -2309,10 +3379,99 @@ class DailyFit(tk.Tk):
         for habit in DATA.get("habits", []):
             days = ", ".join(names[d] for d in habit.get("days", range(7)) if isinstance(d, int) and 0 <= d < 7)
             week = sum(bool(logs.get((date.today()-timedelta(days=i)).isoformat(), {}).get(habit.get("id"))) for i in range(7))
+            target = int(DATA.get("habit_goals", {}).get(habit.get("id"), 0) or 0)
             self.habit_tree.insert("", "end", iid=habit.get("id", str(time.time())),
-                                   values=(days, self.habit_streak(habit.get("id")), f"{week}/7", "Active" if habit.get("active", True) else "Paused"))
+                                   values=(days, self.habit_streak(habit.get("id")), f"{week}/7",
+                                           f"{week}/{target}" if target else "Not set",
+                                           "Active" if habit.get("active", True) else "Paused"))
         active = sum(bool(h.get("active", True)) for h in DATA.get("habits", []))
         self.habit_summary.config(text=f"{active} active habits • progress is a personal record, not a target.")
+        self.draw_habit_heatmap()
+
+    def draw_habit_heatmap(self):
+        canvas = getattr(self, "habit_heatmap", None)
+        if canvas is None or not canvas.winfo_exists():
+            return
+        canvas.delete("all")
+        width = max(420, canvas.winfo_width())
+        cell = 10
+        gap = 3
+        start = date.today() - timedelta(days=83)
+        logs = DATA.get("habit_logs", {})
+        for index in range(84):
+            day = start + timedelta(days=index)
+            count = sum(bool(value) for value in logs.get(day.isoformat(), {}).values()) if isinstance(logs.get(day.isoformat(), {}), dict) else 0
+            column, row = divmod(index, 7)
+            x, y = 32 + column * (cell + gap), 12 + row * (cell + gap)
+            shade = self.theme["accent"] if count else self.theme["panel2"]
+            canvas.create_rectangle(x, y, x + cell, y + cell, fill=shade, outline=self.theme["border"])
+        for index, day_name in enumerate(("M", "W", "F")):
+            canvas.create_text(10, 17 + (index * 3) * (cell + gap), text=day_name,
+                               fill=self.theme["muted"], anchor="w", font=("Segoe UI", 8))
+        canvas.configure(scrollregion=(0, 0, max(width, 32 + 12 * (cell + gap)), 100))
+        # JSON object keys are not ordered by calendar reliably; count explicitly.
+        total = sum(sum(bool(value) for value in logs.get((date.today()-timedelta(days=offset)).isoformat(), {}).values())
+                    for offset in range(84) if isinstance(logs.get((date.today()-timedelta(days=offset)).isoformat(), {}), dict))
+        self.habit_heatmap_summary.config(text=f"{total} habit check-ins in the last 12 weeks. Each square is one day; highlighted squares contain at least one check-in.")
+
+    def set_habit_goal(self):
+        habit = self.selected_habit()
+        if not habit:
+            messagebox.showinfo("Habit goal", "Select a habit first.", parent=self)
+            return
+        target = simpledialog.askinteger("Weekly habit target", "How many days per week? (0 removes the target)",
+                                         initialvalue=int(DATA.get("habit_goals", {}).get(habit["id"], 0) or 0),
+                                         minvalue=0, maxvalue=7, parent=self)
+        if target is None:
+            return
+        goals = DATA.setdefault("habit_goals", {})
+        if target:
+            goals[habit["id"]] = target
+        else:
+            goals.pop(habit["id"], None)
+        save_data()
+        self.refresh_habits()
+
+    def set_habit_reminder(self):
+        habit = self.selected_habit()
+        if not habit:
+            messagebox.showinfo("Habit reminder", "Select a habit first.", parent=self)
+            return
+        current = DATA.setdefault("habit_reminders", {}).get(habit["id"], "")
+        value = simpledialog.askstring("Habit reminder", "Reminder time (HH:MM), or leave blank to turn it off:",
+                                       initialvalue=current, parent=self)
+        if value is None:
+            return
+        value = value.strip()
+        if value:
+            try:
+                value = datetime.strptime(value, "%H:%M").strftime("%H:%M")
+            except ValueError:
+                messagebox.showerror("Time format", "Use HH:MM, such as 17:30.", parent=self)
+                return
+            DATA["habit_reminders"][habit["id"]] = value
+        else:
+            DATA["habit_reminders"].pop(habit["id"], None)
+        save_data()
+
+    def add_habit_note(self, habit):
+        note = simpledialog.askstring("Optional habit note", "Add a short note for today's check-in (optional):", parent=self)
+        if note is None or not note.strip():
+            return
+        record = DATA.setdefault("habit_notes", {}).setdefault(date.today().isoformat(), {})
+        record[str(habit["id"])] = note.strip()[:500]
+        save_data()
+
+    def show_habit_note(self):
+        habit = self.selected_habit()
+        if not habit:
+            messagebox.showinfo("Habit note", "Select a habit first.", parent=self)
+            return
+        note = DATA.get("habit_notes", {}).get(date.today().isoformat(), {}).get(str(habit.get("id")), "")
+        if not note:
+            messagebox.showinfo("Habit note", "There is no note for this habit today.", parent=self)
+            return
+        messagebox.showinfo(f"Today's note · {habit.get('name', 'Habit')}", note, parent=self)
 
     def mark_habit_today(self):
         habit = self.selected_habit()
@@ -2320,6 +3479,8 @@ class DailyFit(tk.Tk):
             return
         today_logs = DATA.setdefault("habit_logs", {}).setdefault(date.today().isoformat(), {})
         today_logs[habit["id"]] = not today_logs.get(habit["id"], False)
+        if today_logs[habit["id"]] and messagebox.askyesno("Habit note", "Add an optional note for this check-in?", parent=self):
+            self.add_habit_note(habit)
         save_data()
         self.refresh_habits()
 
@@ -2383,11 +3544,13 @@ class DailyFit(tk.Tk):
         self.label(rest_control, "Rest minutes", 9, self.theme["fg"], bg=self.theme["panel"]).pack(side="left")
         tk.Entry(rest_control, textvariable=self.rest_minutes_var, width=5, relief="flat",
                  bg=self.theme["panel2"], fg=self.theme["fg"], insertbackground=self.theme["fg"]).pack(side="left", padx=5)
-        self.rest_seconds = int(DATA.get("rest_length", 1)) * 60
-        self.timer_label = self.label(rest, "01:00", 28, self.theme["fg"], True)
+        if not getattr(self, "rest_running", False):
+            self.rest_seconds = int(DATA.get("rest_length", 1)) * 60
+        self.timer_label = self.label(rest, f"{self.rest_seconds//60:02}:{self.rest_seconds%60:02}", 28, self.theme["fg"], True)
         self.timer_label.pack(anchor="w", pady=6)
         self.button(rest, "Start / reset rest timer", self.start_rest, primary=True).pack(anchor="w")
-        self.rest_running = False
+        if not hasattr(self, "rest_running"):
+            self.rest_running = False
         if DATA.get("wellness_enabled", True):
             self.label(movement, "Optional idea: take a short stretch or screen break when you feel like one.",
                        9, self.theme["muted"]).pack(anchor="w", pady=6)
@@ -2409,8 +3572,25 @@ class DailyFit(tk.Tk):
         self.label(presets, "Quick length:", 9, self.theme["muted"], bg=self.theme["panel"]).pack(side="left", padx=(0, 4))
         for preset in (15, 25, 45, 60):
             self.button(presets, f"{preset} min", lambda value=preset: self.focus_minutes_var.set(str(value))).pack(side="left", padx=2)
+        cycle_row = tk.Frame(focus_inner, bg=self.theme["panel"])
+        cycle_row.pack(anchor="w", pady=4)
+        self.focus_break_var = tk.BooleanVar(value=bool(DATA.get("focus_break_enabled", False)))
+        tk.Checkbutton(cycle_row, text="Ask if I want a break when the timer ends",
+                       variable=self.focus_break_var, bg=self.theme["panel"], fg=self.theme["fg"],
+                       selectcolor=self.theme["panel2"], activebackground=self.theme["panel"],
+                       activeforeground=self.theme["fg"]).pack(side="left")
+        self.focus_break_length_var = tk.StringVar(value=str(DATA.get("focus_break_length", 5)))
+        tk.Label(cycle_row, text="Break minutes", bg=self.theme["panel"], fg=self.theme["muted"]).pack(side="left", padx=(8, 3))
+        tk.Entry(cycle_row, textvariable=self.focus_break_length_var, width=5).pack(side="left")
+        self.focus_sound_var = tk.BooleanVar(value=bool(DATA.get("focus_sound_enabled", True)))
+        tk.Checkbutton(cycle_row, text="Play a finish sound", variable=self.focus_sound_var,
+                       bg=self.theme["panel"], fg=self.theme["fg"], selectcolor=self.theme["panel2"],
+                       activebackground=self.theme["panel"], activeforeground=self.theme["fg"]).pack(side="left", padx=8)
+        self.button(focus_inner, "Save timer options", self.save_focus_options).pack(anchor="w", pady=(1, 4))
         self.focus_label = self.label(focus_inner, "25:00", 30, self.theme["fg"], True)
         self.focus_label.pack(anchor="w", pady=6)
+        if self.focus_running:
+            self.focus_label.config(text=f"{self.focus_remaining//60:02}:{self.focus_remaining%60:02}")
         focus_actions = tk.Frame(focus_inner, bg=self.theme["panel"])
         focus_actions.pack(anchor="w")
         self.button(focus_actions, "Start / resume", self.start_focus, primary=True).pack(side="left", padx=(0, 4))
@@ -2501,6 +3681,20 @@ class DailyFit(tk.Tk):
         self.focus_running = True
         self.update_focus_timer()
 
+    def save_focus_options(self):
+        try:
+            break_length = int(self.focus_break_length_var.get().strip())
+            if not 1 <= break_length <= 60:
+                raise ValueError
+        except (ValueError, TypeError):
+            messagebox.showerror("Break length", "Choose a break length from 1 to 60 minutes.", parent=self)
+            return
+        DATA["focus_break_enabled"] = bool(self.focus_break_var.get())
+        DATA["focus_break_length"] = break_length
+        DATA["focus_sound_enabled"] = bool(self.focus_sound_var.get())
+        save_data()
+        messagebox.showinfo("Timer options saved", "Your optional break prompt and finish sound settings are saved.", parent=self)
+
     def pause_focus(self):
         self.focus_running = False
 
@@ -2522,7 +3716,25 @@ class DailyFit(tk.Tk):
                  "completed_at": datetime.now().isoformat(timespec="minutes")}
             )
             save_data()
-            self.show_notification("Study timer", "Your study timer is finished. Take a break if you want.")
+            if DATA.get("focus_sound_enabled", True):
+                try:
+                    import winsound
+                    winsound.MessageBeep(winsound.MB_OK)
+                except (ImportError, RuntimeError):
+                    pass
+            if DATA.get("focus_break_enabled", False):
+                break_length = max(1, min(60, int(DATA.get("focus_break_length", 5) or 5)))
+                if messagebox.askyesno("Study timer finished", f"Your study timer is finished. Start an optional {break_length}-minute rest timer?", parent=self):
+                    DATA["rest_length"] = break_length
+                    self.rest_minutes_var.set(str(break_length))
+                    save_data()
+                    self.rest_seconds = break_length * 60
+                    self.rest_running = True
+                    self.update_rest_label()
+                else:
+                    self.show_notification("Study timer", "Your timer is finished. You can take a break whenever you want.")
+            else:
+                self.show_notification("Study timer", "Your timer is finished. You can take a break whenever you want.")
             self.refresh_focus_summary()
             return
         if hasattr(self, "focus_label") and self.focus_label.winfo_exists():
@@ -2560,6 +3772,14 @@ class DailyFit(tk.Tk):
     def refresh_focus_summary(self):
         if not hasattr(self, "focus_summary") or not self.focus_summary.winfo_exists():
             return
+        if not DATA.get("statistics_enabled", True):
+            target = self.counter_value(DATA.get("daily_study_limit_minutes", 0))
+            if target:
+                today_total = study_totals(DATA.get("focus_sessions", {}))["today"]
+                self.focus_summary.config(text=f"Study summaries are hidden in Settings. Today's optional guide: {today_total}/{target} min.")
+            else:
+                self.focus_summary.config(text="Study summaries are hidden in Settings.")
+            return
         logs = DATA.get("focus_sessions", {})
         today = date.today()
         week_start = today - timedelta(days=6)
@@ -2577,7 +3797,9 @@ class DailyFit(tk.Tk):
                 totals["week"] += minutes
             if month_start <= session_day <= today:
                 totals["month"] += minutes
-        self.focus_summary.config(text=f"Study time • today {totals['today']} min • last 7 days {totals['week']} min • this month {totals['month']} min.")
+        target = self.counter_value(DATA.get("daily_study_limit_minutes", 0))
+        target_text = f" • optional daily guide {totals['today']}/{target} min" if target else ""
+        self.focus_summary.config(text=f"Study time • today {totals['today']} min • last 7 days {totals['week']} min • this month {totals['month']} min{target_text}.")
 
     def save_checkin(self):
         DATA.setdefault("mood_logs", {})[day_key()] = self.mood_var.get()
@@ -2671,6 +3893,10 @@ class DailyFit(tk.Tk):
         self.button(note_actions, "Duplicate", self.duplicate_note).pack(side="left", padx=3)
         self.button(note_actions, "Archive / restore", self.archive_note).pack(side="left", padx=3)
         self.button(note_actions, "Export note…", self.export_current_note).pack(side="left", padx=3)
+        self.button(note_actions, "Export visible notes…", self.export_visible_notes).pack(side="left", padx=3)
+        self.button(note_actions, "Archive visible notes…", self.archive_visible_notes).pack(side="left", padx=3)
+        self.button(note_actions, "History / restore…", self.show_note_history).pack(side="left", padx=3)
+        self.button(note_actions, "Preview…", self.preview_note).pack(side="left", padx=3)
         body = tk.PanedWindow(self.page_host, orient="horizontal", bg=self.theme["bg"],
                               sashwidth=6, relief="flat")
         body.pack(fill="both", expand=True, pady=5)
@@ -2704,6 +3930,12 @@ class DailyFit(tk.Tk):
         self.notes_box.bind("<<Modified>>", self.mark_notes_dirty)
         self.notes_box.bind("<Control-b>", lambda _e: self.format_note("bold"))
         self.notes_box.bind("<Control-i>", lambda _e: self.format_note("italic"))
+        note_status = tk.Frame(right, bg=self.theme["bg"])
+        note_status.pack(fill="x", pady=(3, 0))
+        self.note_save_state = self.label(note_status, "All changes saved locally.", 9, self.theme["muted"], bg=self.theme["bg"])
+        self.note_save_state.pack(side="left")
+        self.note_word_count_label = self.label(note_status, "0 words", 9, self.theme["muted"], bg=self.theme["bg"])
+        self.note_word_count_label.pack(side="right")
         self.current_note_id = None
         if not DATA.get("notes_entries"):
             self.new_note()
@@ -2779,6 +4011,7 @@ class DailyFit(tk.Tk):
         self.notes_box.insert("1.0", note.get("body", ""))
         self.notes_box.edit_modified(False)
         self.notes_dirty = False
+        self.refresh_note_status()
         if selected_id in self.note_ids:
             idx = self.note_ids.index(selected_id)
             if self.notes_list.curselection() != (idx,):
@@ -2849,14 +4082,20 @@ class DailyFit(tk.Tk):
             except ValueError:
                 messagebox.showerror("Date format", "Enter a due date as YYYY-MM-DD.", parent=self)
                 return
+        body = self.notes_box.get("1.0", "end").rstrip()
+        if len(body) > 250_000:
+            messagebox.showerror("Note is too long", "A note can contain at most 250,000 characters.", parent=self)
+            return
+        self.record_note_revision(note, body)
         note.update({"title": self.note_title_var.get().strip()[:120] or "Untitled note",
                      "category": self.note_category_var.get().strip()[:40] or "General",
                      "tags": self.note_tags_var.get().strip()[:200], "due": due,
-                     "date": note_date, "body": self.notes_box.get("1.0", "end").rstrip()})
+                     "date": note_date, "body": body})
         DATA["notes"] = note["body"]
         save_data()
         self.notes_dirty = False
         self.notes_box.edit_modified(False)
+        self.refresh_note_status()
         self.refresh_notes_list()
         messagebox.showinfo("Saved", "Your note has been saved on this computer.", parent=self)
 
@@ -2869,23 +4108,27 @@ class DailyFit(tk.Tk):
     def save_notes_silent(self):
         note = self.current_note()
         if note:
+            body = self.notes_box.get("1.0", "end").rstrip()
+            self.record_note_revision(note, body)
             note.update({"title": self.note_title_var.get().strip() or note.get("title", "Untitled note"),
                          "category": self.note_category_var.get().strip() or "General",
                          "tags": self.note_tags_var.get().strip(),
                          "date": self.note_date_var.get().strip(),
                          "due": self.note_due_var.get().strip(),
-                         "body": self.notes_box.get("1.0", "end").rstrip()})
+                         "body": body[:250_000]})
             DATA["notes"] = note["body"]
         save_data()
         self.notes_dirty = False
         if hasattr(self, "notes_box") and self.notes_box.winfo_exists():
             self.notes_box.edit_modified(False)
         self.refresh_notes_list()
+        self.refresh_note_status()
 
     def mark_notes_dirty(self, _event=None):
         if hasattr(self, "notes_box") and self.notes_box.edit_modified():
             self.notes_dirty = True
             self.notes_box.edit_modified(False)
+            self.refresh_note_status()
 
     def duplicate_note(self):
         note = self.current_note()
@@ -2928,6 +4171,120 @@ class DailyFit(tk.Tk):
 
     def mark_note_metadata_dirty(self, *_args):
         self.notes_dirty = True
+        self.refresh_note_status()
+
+    def refresh_note_status(self):
+        if not hasattr(self, "note_word_count_label") or not self.note_word_count_label.winfo_exists():
+            return
+        try:
+            body = self.notes_box.get("1.0", "end").rstrip()
+            self.note_word_count_label.config(text=f"{word_count(body)} words · {len(body)} characters")
+            self.note_save_state.config(text="Unsaved changes" if self.notes_dirty else "All changes saved locally.",
+                                        fg=self.theme["accent"] if self.notes_dirty else self.theme["muted"])
+        except tk.TclError:
+            pass
+
+    @staticmethod
+    def record_note_revision(note, new_body):
+        old_body = str(note.get("body", ""))
+        if old_body and old_body != new_body:
+            history = note.setdefault("history", [])
+            if not isinstance(history, list):
+                history = note["history"] = []
+            history.append({"saved_at": datetime.now().isoformat(timespec="seconds"), "body": old_body[:250_000]})
+            note["history"] = history[-20:]
+
+    def preview_note(self):
+        note = self.current_note()
+        if not note:
+            return
+        body = self.notes_box.get("1.0", "end").rstrip()
+        window = tk.Toplevel(self)
+        window.title("Note preview")
+        window.transient(self)
+        window.geometry("680x520")
+        window.configure(bg=self.theme["bg"])
+        self.label(window, self.note_title_var.get().strip() or "Untitled note", 16, self.theme["accent"], True).pack(anchor="w", padx=16, pady=(14, 5))
+        self.label(window, f"{word_count(body)} words · {len(body)} characters · {self.note_category_var.get()}", 9, self.theme["muted"]).pack(anchor="w", padx=16, pady=(0, 8))
+        preview = tk.Text(window, wrap="word", bg=self.theme["panel"], fg=self.theme["fg"], relief="flat", padx=14, pady=10)
+        preview.pack(fill="both", expand=True, padx=16, pady=4)
+        preview.insert("1.0", body)
+        preview.configure(state="disabled")
+        self.button(window, "Close", window.destroy).pack(anchor="e", padx=16, pady=12)
+
+    def show_note_history(self):
+        note = self.current_note()
+        if not note:
+            return
+        if self.notes_dirty:
+            self.save_notes_silent()
+            note = self.current_note()
+        history = note.get("history", [])
+        if not isinstance(history, list) or not history:
+            messagebox.showinfo("Note history", "Older saved versions will appear here after you edit and save this note.", parent=self)
+            return
+        choices = [f"{index+1}. {item.get('saved_at', 'Previous version')} · {word_count(item.get('body', ''))} words"
+                   for index, item in enumerate(reversed(history)) if isinstance(item, dict)]
+        choice = simpledialog.askinteger("Restore note version", "Choose a previous version number:\n" + "\n".join(choices),
+                                         minvalue=1, maxvalue=len(choices), parent=self)
+        if choice is None:
+            return
+        selected = history[-choice]
+        if not messagebox.askyesno("Restore note version", "Replace the current editor with this older text? The current saved text will also be kept in history.", parent=self):
+            return
+        self.record_note_revision(note, self.notes_box.get("1.0", "end").rstrip())
+        body = str(selected.get("body", ""))[:250_000]
+        self.notes_box.delete("1.0", "end")
+        self.notes_box.insert("1.0", body)
+        self.notes_dirty = True
+        self.refresh_note_status()
+        self.save_notes_silent()
+
+    def export_visible_notes(self):
+        query = self.notes_search_var.get().strip().casefold()
+        show_archived = bool(self.notes_archived_var.get())
+        notes = [note for note in DATA.get("notes_entries", [])
+                 if bool(note.get("archived")) == show_archived
+                 and (not query or query in " ".join(str(note.get(key, "")) for key in ("title", "category", "tags", "body")).casefold())]
+        if not notes:
+            messagebox.showinfo("Export notes", "No visible notes match the current filter.", parent=self)
+            return
+        if self.notes_dirty:
+            self.save_notes_silent()
+        path = filedialog.asksaveasfilename(parent=self, title="Export visible notes", defaultextension=".md",
+                                            filetypes=[("Markdown", "*.md"), ("Text", "*.txt")], initialfile="DailyFit-notes.md")
+        if not path:
+            return
+        content = "\n\n---\n\n".join(f"# {note.get('title', 'Untitled')}\n\nCategory: {note.get('category', 'General')} · {note.get('date', '')}\n\n{note.get('body', '')}" for note in notes)
+        try:
+            Path(path).write_text(content, encoding="utf-8")
+            messagebox.showinfo("Notes exported", f"Exported {len(notes)} notes to one local file.", parent=self)
+        except OSError as exc:
+            messagebox.showerror("Notes export failed", str(exc), parent=self)
+
+    def archive_visible_notes(self):
+        query = self.notes_search_var.get().strip().casefold()
+        notes = [note for note in DATA.get("notes_entries", []) if not note.get("archived")
+                 and (not query or query in " ".join(str(note.get(key, "")) for key in ("title", "category", "tags", "body")).casefold())]
+        if not notes or not messagebox.askyesno("Archive visible notes", f"Archive {len(notes)} matching notes? You can restore them later.", parent=self):
+            return
+        if self.notes_dirty:
+            self.save_notes_silent()
+        try:
+            self.preserve_before_bulk_edit()
+        except OSError as exc:
+            messagebox.showerror("Notes not archived", f"DailyFit could not create the safety copy: {exc}", parent=self)
+            return
+        for note in notes:
+            note["archived"] = True
+        save_data()
+        self.refresh_notes_list()
+        if self.note_ids:
+            self.notes_list.selection_set(0)
+            self.select_note()
+        else:
+            self.current_note_id = None
+            self.new_note()
 
     def refresh_calendar_background(self):
         # Keep the dashboard's holiday decision in sync from bundled offline data.
@@ -2989,6 +4346,29 @@ class DailyFit(tk.Tk):
         self.button(row, "Edit / delete event", self.manage_calendar_event).pack(side="left", padx=4)
         self.button(row, "Duplicate event", self.duplicate_calendar_event).pack(side="left", padx=4)
         self.button(row, "Export events CSV…", self.export_calendar_events).pack(side="left", padx=4)
+        tools_row = tk.Frame(self.page_host, bg=self.theme["bg"])
+        tools_row.pack(fill="x", pady=(3, 5))
+        self.button(tools_row, "Import / export ICS…", self.calendar_ics_menu).pack(side="left", padx=4)
+        self.button(tools_row, "Import school closures CSV…", self.import_school_closures).pack(side="left", padx=4)
+        self.button(tools_row, "Upcoming agenda…", self.show_calendar_agenda).pack(side="left", padx=4)
+        self.button(tools_row, "Save print view…", self.export_calendar_print_view).pack(side="left", padx=4)
+        self.button(tools_row, "Skip this repeated date", self.skip_calendar_occurrence).pack(side="left", padx=4)
+        term_row = tk.Frame(self.page_host, bg=self.theme["bg"])
+        term_row.pack(fill="x", pady=(0, 4))
+        self.button(term_row, "School term dates…", self.set_calendar_term_dates).pack(side="left", padx=4)
+        term_start, term_end = DATA.get("calendar_term_start", ""), DATA.get("calendar_term_end", "")
+        if term_start and term_end:
+            self.label(term_row, f"Current term: {term_start} to {term_end}", 9,
+                       self.theme["muted"], bg=self.theme["bg"]).pack(side="left", padx=5)
+        tk.Label(tools_row, text="Category", bg=self.theme["bg"], fg=self.theme["muted"]).pack(side="right", padx=(8, 3))
+        categories = ["All", *dict.fromkeys([*DATA.get("calendar_categories", []), "Exam",
+                      *(str(item.get("category", "Other")) for item in DATA.get("calendar_events", [])
+                        if isinstance(item, dict) and item.get("category"))])]
+        self.calendar_category_var = tk.StringVar(value="All")
+        self.calendar_category_box = ttk.Combobox(tools_row, textvariable=self.calendar_category_var,
+                                                  values=categories, state="readonly", width=13)
+        self.calendar_category_box.pack(side="right")
+        self.calendar_category_box.bind("<<ComboboxSelected>>", lambda _event: self.load_calendar())
         link = tk.Label(
             self.page_host,
             text="Calendar data: NepDate • MIT open source • informational, not official. Tithi and event details cover BS 2077-01-01 through 2084-08-20; BS/AD date conversion covers a wider range.",
@@ -3000,6 +4380,33 @@ class DailyFit(tk.Tk):
         self.calendar_upcoming_label = self.label(self.page_host, "", 9, self.theme["muted"], wraplength=700)
         self.calendar_upcoming_label.pack(anchor="w", pady=(3, 8))
         self.load_calendar()
+
+    def set_calendar_term_dates(self):
+        start = simpledialog.askstring("School term dates", "Term start (YYYY-MM-DD), or leave blank to clear both dates:",
+                                       initialvalue=DATA.get("calendar_term_start", ""), parent=self)
+        if start is None:
+            return
+        start = start.strip()
+        if not start:
+            DATA["calendar_term_start"] = ""
+            DATA["calendar_term_end"] = ""
+            save_data()
+            self.show_page("Calendar")
+            return
+        end = simpledialog.askstring("School term dates", "Term end (YYYY-MM-DD):",
+                                     initialvalue=DATA.get("calendar_term_end", ""), parent=self)
+        if end is None:
+            return
+        try:
+            start_day, end_day = date.fromisoformat(start), date.fromisoformat(end.strip())
+            if end_day < start_day:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("School term dates", "Enter real dates and make sure the end date is on or after the start date.", parent=self)
+            return
+        DATA["calendar_term_start"], DATA["calendar_term_end"] = start_day.isoformat(), end_day.isoformat()
+        save_data()
+        self.show_page("Calendar")
 
     def change_calendar_month(self, offset):
         if self.calendar_bs_year is None or self.calendar_bs_month is None:
@@ -3129,6 +4536,8 @@ class DailyFit(tk.Tk):
         except ValueError:
             return []
         found = []
+        category_var = getattr(self, "calendar_category_var", None)
+        selected_category = category_var.get() if category_var is not None else "All"
         for event in DATA.get("calendar_events", []):
             try:
                 start = date.fromisoformat(event.get("date", ""))
@@ -3145,7 +4554,20 @@ class DailyFit(tk.Tk):
             elif repeat == "Yearly":
                 matches = target >= start and (target.month, target.day) == (start.month, start.day)
             if matches:
+                exceptions = event.get("exceptions", [])
+                if isinstance(exceptions, list) and target.isoformat() in exceptions:
+                    continue
+                if selected_category != "All" and str(event.get("category", "Other")) != selected_category:
+                    continue
                 found.append({**event, "title": event.get("title", "Event")})
+        if selected_category in {"All", "Exam"}:
+            for task in DATA.get("tasks", []):
+                if (isinstance(task, dict) and not task.get("archived") and task.get("status") != "Done"
+                        and str(task.get("subject", "")).casefold() in {"exam", "test"}
+                        and task.get("due") == date_text):
+                    found.append({"id": f"exam-task-{task.get('id', '')}", "title": task.get("title", "Exam"),
+                                  "date": date_text, "time": task.get("exam_time", ""),
+                                  "category": "Exam", "color": self.theme["accent"], "exam": True})
         return found
 
     def add_calendar_event(self):
@@ -3180,6 +4602,14 @@ class DailyFit(tk.Tk):
         if repeat not in {"Never", "Daily", "Weekly", "Monthly", "Yearly"}:
             messagebox.showerror("Repeat option", "Choose Never, Daily, Weekly, Monthly, or Yearly.", parent=self)
             return
+        categories = DATA.setdefault("calendar_categories", ["School", "Personal", "Other"])
+        category = simpledialog.askstring("Event category", "Category (for example School, Exam, or Personal):",
+                                          initialvalue="School", parent=self)
+        if category is None:
+            return
+        category = category.strip()[:80] or "Other"
+        if category.casefold() not in {str(item).casefold() for item in categories}:
+            categories.append(category)
         event_color = colorchooser.askcolor(color=self.theme["accent"], title="Choose event color", parent=self)[1]
         if event_color is None:
             event_color = self.theme["accent"]
@@ -3195,7 +4625,7 @@ class DailyFit(tk.Tk):
             "id": str(int(time.time() * 1000)), "title": title.strip()[:100],
             "date": date_text.strip(), "description": description.strip()[:500],
             "all_day": all_day, "time": event_time, "repeat": repeat, "reminder_minutes": reminder,
-            "color": event_color,
+            "color": event_color, "category": category, "exceptions": [],
         })
         save_data()
         self.load_calendar()
@@ -3245,7 +4675,7 @@ class DailyFit(tk.Tk):
             initialfile=f"DailyFit-calendar-{date.today().isoformat()}.csv")
         if not path:
             return
-        columns = ("date", "time", "title", "description", "all_day", "repeat", "reminder_minutes", "color")
+        columns = ("date", "time", "title", "description", "all_day", "repeat", "reminder_minutes", "color", "category", "exceptions")
         try:
             with Path(path).open("w", newline="", encoding="utf-8-sig") as stream:
                 writer = csv.DictWriter(stream, fieldnames=columns, extrasaction="ignore")
@@ -3256,6 +4686,152 @@ class DailyFit(tk.Tk):
             messagebox.showinfo("Calendar exported", "Your saved events were exported as CSV.", parent=self)
         except (OSError, csv.Error) as exc:
             messagebox.showerror("Calendar export failed", str(exc), parent=self)
+
+    def calendar_ics_menu(self):
+        choice = messagebox.askyesnocancel("Calendar file", "Yes: import an ICS calendar file.\nNo: export your saved events to ICS.", parent=self)
+        if choice is True:
+            self.import_calendar_ics()
+        elif choice is False:
+            self.export_calendar_ics()
+
+    def import_calendar_ics(self):
+        path = filedialog.askopenfilename(parent=self, title="Import calendar events",
+                                          filetypes=[("iCalendar files", "*.ics"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            incoming = import_ics(Path(path).read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeError, ValueError) as exc:
+            messagebox.showerror("Calendar import failed", str(exc), parent=self)
+            return
+        if not incoming:
+            messagebox.showinfo("Calendar import", "No supported calendar events were found in that file.", parent=self)
+            return
+        existing = {(str(event.get("date")), str(event.get("time")), str(event.get("title", "")).casefold())
+                    for event in DATA.get("calendar_events", []) if isinstance(event, dict)}
+        new_events = [event for event in incoming if (event["date"], event["time"], event["title"].casefold()) not in existing]
+        preview = f"Found {len(incoming)} events; {len(new_events)} appear new and {len(incoming)-len(new_events)} match saved date, time, and title. Import the new events?"
+        if not messagebox.askyesno("Preview ICS import", preview, parent=self):
+            return
+        if new_events:
+            try:
+                self.preserve_before_bulk_edit()
+            except OSError as exc:
+                messagebox.showerror("Calendar not imported", f"DailyFit could not create the safety copy: {exc}", parent=self)
+                return
+        for event in new_events:
+            event["id"] = str(time.time_ns()) + f"-{len(DATA.get('calendar_events', []))}"
+            event["reminder_minutes"] = 0
+            event.setdefault("category", "Other")
+            event.setdefault("exceptions", [])
+            if not re.fullmatch(r"#[0-9A-Fa-f]{6}", str(event.get("color", ""))):
+                event["color"] = self.theme["accent"]
+        DATA.setdefault("calendar_events", []).extend(new_events)
+        save_data()
+        self.load_calendar()
+
+    def export_calendar_ics(self):
+        path = filedialog.asksaveasfilename(parent=self, title="Export calendar events", defaultextension=".ics",
+                                            filetypes=[("iCalendar files", "*.ics")], initialfile="DailyFit-calendar.ics")
+        if not path:
+            return
+        try:
+            Path(path).write_text(export_ics(DATA.get("calendar_events", [])), encoding="utf-8", newline="")
+            messagebox.showinfo("Calendar exported", "Saved events were exported to an offline ICS file.", parent=self)
+        except OSError as exc:
+            messagebox.showerror("Calendar export failed", str(exc), parent=self)
+
+    def import_school_closures(self):
+        path = filedialog.askopenfilename(parent=self, title="Import school-closure dates",
+                                          filetypes=[("CSV files", "*.csv"), ("Text files", "*.txt")])
+        if not path:
+            return
+        try:
+            days = parse_closure_csv(Path(path).read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeError, ValueError) as exc:
+            messagebox.showerror("Closure import failed", str(exc), parent=self)
+            return
+        if not days:
+            messagebox.showinfo("Closure import", "No closure dates were found.", parent=self)
+            return
+        existing = DATA.setdefault("school_closures", [])
+        fresh = [item for item in days if item not in existing]
+        preview = f"Import {len(fresh)} new closure dates from {len(days)} valid dates?\n\n" + "\n".join(days[:8])
+        if not messagebox.askyesno("Preview school closures", preview, parent=self):
+            return
+        if fresh:
+            try:
+                self.preserve_before_bulk_edit()
+            except OSError as exc:
+                messagebox.showerror("Closures not imported", f"DailyFit could not create the safety copy: {exc}", parent=self)
+                return
+        existing.extend(fresh)
+        save_data()
+        self.load_calendar()
+
+    def skip_calendar_occurrence(self):
+        selected = self.selected_calendar_ad
+        if not selected:
+            messagebox.showinfo("Skip occurrence", "Select a calendar date first.", parent=self)
+            return
+        events = [event for event in self.events_for_date(selected) if event.get("repeat") not in {None, "", "Never"}]
+        if not events:
+            messagebox.showinfo("Skip occurrence", "Select a date containing a repeated saved event.", parent=self)
+            return
+        labels = [f"{event.get('title', 'Event')} · {event.get('date', '')}" for event in events]
+        choice = simpledialog.askstring("Skip one occurrence", "Enter the repeated event number to skip on this date:\n" +
+                                        "\n".join(f"{index+1}. {label}" for index, label in enumerate(labels)), parent=self)
+        if choice is None:
+            return
+        try:
+            event = events[int(choice)-1]
+        except (ValueError, IndexError):
+            messagebox.showerror("Skip occurrence", "Choose one of the listed event numbers.", parent=self)
+            return
+        source = next((item for item in DATA.get("calendar_events", []) if item.get("id") == event.get("id")), None)
+        if not source:
+            return
+        source.setdefault("exceptions", [])
+        if selected not in source["exceptions"]:
+            source["exceptions"].append(selected)
+        save_data()
+        self.load_calendar()
+
+    def show_calendar_agenda(self):
+        window = tk.Toplevel(self)
+        window.title("DailyFit upcoming agenda")
+        window.transient(self)
+        window.geometry("680x520")
+        window.configure(bg=self.theme["bg"])
+        self.label(window, "UPCOMING AGENDA · NEXT 90 DAYS", 13, self.theme["accent"], True).pack(anchor="w", padx=16, pady=(14, 8))
+        tree = ttk.Treeview(window, columns=("date", "time", "title", "category"), show="headings", height=18)
+        for column, title, width in (("date", "Date", 110), ("time", "Time", 80), ("title", "Event", 300), ("category", "Category", 120)):
+            tree.heading(column, text=title)
+            tree.column(column, width=width, anchor="w")
+        tree.pack(fill="both", expand=True, padx=16, pady=6)
+        for offset in range(90):
+            day = date.today() + timedelta(days=offset)
+            for event in self.events_for_date(day.isoformat()):
+                tree.insert("", "end", values=(day.isoformat(), event.get("time") or "All day",
+                                                  event.get("title", "Event"), event.get("category", "Other")))
+        self.button(window, "Save print view…", self.export_calendar_print_view).pack(anchor="e", padx=16, pady=(2, 12))
+
+    def export_calendar_print_view(self):
+        rows = []
+        for offset in range(90):
+            day = date.today() + timedelta(days=offset)
+            for event in self.events_for_date(day.isoformat()):
+                rows.append((f"{day.isoformat()} · {event.get('time') or 'All day'}",
+                             f"{event.get('title', 'Event')} · {event.get('category', 'Other')}"))
+        path = filedialog.asksaveasfilename(parent=self, title="Save print-friendly agenda", defaultextension=".html",
+                                            filetypes=[("HTML file", "*.html")], initialfile="DailyFit-agenda.html")
+        if not path:
+            return
+        try:
+            Path(path).write_text(printable_html("DailyFit · Upcoming 90-day agenda", rows), encoding="utf-8")
+            messagebox.showinfo("Agenda saved", "The print-friendly HTML file was saved. Open it in a browser and choose Print.", parent=self)
+        except OSError as exc:
+            messagebox.showerror("Agenda export failed", str(exc), parent=self)
 
     def load_calendar(self, force=False):
         if self.calendar_loading:
@@ -3593,7 +5169,7 @@ class DailyFit(tk.Tk):
         self.dashboard_order_list.pack(side="left", pady=4)
         self.dashboard_order_list.bind("<B1-Motion>", self.drag_dashboard_card)
         self.dashboard_widget_vars = {}
-        for key, title in (("counters", "Counters"), ("timetable", "Timetable"),
+        for key, title in (("live_clock", "Live clock & exam timer"), ("counters", "Counters"), ("timetable", "Timetable"),
                            ("periods", "Current / next"), ("exams", "Upcoming exams"),
                            ("nepali", "Nepali Patro")):
             var = tk.BooleanVar(value=bool(DATA.get("dashboard_widgets", {}).get(key, True)))
@@ -3635,6 +5211,22 @@ class DailyFit(tk.Tk):
         tk.Checkbutton(inner, text="Show optional wellness prompts", variable=self.wellness_var,
                        bg=self.theme["panel"], fg=self.theme["fg"], selectcolor=self.theme["panel2"],
                        activebackground=self.theme["panel"], activeforeground=self.theme["fg"]).pack(anchor="w")
+        self.statistics_enabled_var = tk.BooleanVar(value=bool(DATA.get("statistics_enabled", True)))
+        tk.Checkbutton(inner, text="Show task and study progress summaries",
+                       variable=self.statistics_enabled_var, bg=self.theme["panel"], fg=self.theme["fg"],
+                       selectcolor=self.theme["panel2"], activebackground=self.theme["panel"],
+                       activeforeground=self.theme["fg"]).pack(anchor="w", pady=(4, 0))
+        self.label(inner, "This only hides task and study summaries; it keeps your saved records, reminders, and live exam timer.",
+                   9, self.theme["muted"]).pack(anchor="w", pady=(0, 4))
+        study_target = tk.Frame(inner, bg=self.theme["panel"])
+        study_target.pack(anchor="w", pady=2)
+        self.label(study_target, "Optional daily study target (minutes; 0 turns it off)", 9,
+                   self.theme["fg"], bg=self.theme["panel"]).pack(side="left")
+        self.daily_study_target_var = tk.StringVar(value=str(DATA.get("daily_study_limit_minutes", 0)))
+        tk.Entry(study_target, textvariable=self.daily_study_target_var, width=7, relief="flat",
+                 bg=self.theme["panel2"], fg=self.theme["fg"], insertbackground=self.theme["fg"]).pack(side="left", padx=6, ipady=4)
+        self.label(inner, "The target is a guide. It never stops a timer or locks a feature.",
+                   9, self.theme["muted"]).pack(anchor="w")
         self.button(inner, "Save preferences", self.save_preferences, primary=True).pack(anchor="w", pady=5)
 
         _, inner = self.card(self.page_host)
@@ -3705,6 +5297,10 @@ class DailyFit(tk.Tk):
         self.button(sound_row, "Choose WAV…", self.choose_period_sound).pack(side="left", padx=5)
         self.button(sound_row, "Save alert settings", self.save_period_alert_settings, primary=True).pack(side="left")
         self.button(sound_row, "Preview", self.preview_period_alert).pack(side="left", padx=5)
+        reminder_history_row = tk.Frame(inner, bg=self.theme["panel"])
+        reminder_history_row.pack(anchor="w", pady=(6, 0))
+        self.button(reminder_history_row, "View reminder history…", self.show_reminder_history).pack(side="left", padx=(0, 5))
+        self.button(reminder_history_row, "Clear reminder history…", self.clear_reminder_history).pack(side="left", padx=5)
 
         _, inner = self.card(self.page_host)
         self.label(inner, "AUTOMATIC UPDATES", 9, self.theme["muted"], True).pack(anchor="w")
@@ -3713,13 +5309,26 @@ class DailyFit(tk.Tk):
         self.repo_var = tk.StringVar(value=DATA.get("github_repo", ""))
         tk.Entry(inner, textvariable=self.repo_var, width=42, bg=self.theme["panel2"],
                  fg=self.theme["fg"], insertbackground=self.theme["fg"], relief="flat").pack(anchor="w", ipady=6)
+        update_options = tk.Frame(inner, bg=self.theme["panel"])
+        update_options.pack(anchor="w", pady=(5, 0))
+        self.update_checks_var = tk.BooleanVar(value=bool(DATA.get("update_checks_enabled", True)))
+        tk.Checkbutton(update_options, text="Check automatically (manual check stays available)",
+                       variable=self.update_checks_var, bg=self.theme["panel"], fg=self.theme["fg"],
+                       selectcolor=self.theme["panel2"], activebackground=self.theme["panel"],
+                       activeforeground=self.theme["fg"]).pack(side="left")
+        self.update_channel_var = tk.StringVar(value=DATA.get("update_channel", "stable"))
+        self.label(update_options, "Channel", 9, self.theme["muted"], bg=self.theme["panel"]).pack(side="left", padx=(12, 3))
+        ttk.Combobox(update_options, textvariable=self.update_channel_var,
+                     values=["stable", "preview"], state="readonly", width=9).pack(side="left")
         row = tk.Frame(inner, bg=self.theme["panel"])
         row.pack(anchor="w", pady=8)
         self.button(row, "Save repository", self.save_repo, primary=True).pack(side="left", padx=(0, 7))
+        self.button(row, "Save update settings", self.save_update_preferences).pack(side="left", padx=(0, 7))
         self.button(row, "Check for updates now", lambda: self.check_for_updates(silent=False)).pack(side="left")
         self.label(inner, f"Installed version: {APP_VERSION}", 9, self.theme["muted"]).pack(anchor="w")
         self.label(inner, "Self-update activates after the project has a GitHub Release containing DailyFit.exe and DailyFit.exe.sha256.",
                    9, self.theme["muted"], wraplength=700).pack(anchor="w", pady=(4, 0))
+        self.button(inner, "View installed update history", self.show_update_history).pack(anchor="w", pady=(4, 0))
 
         _, inner = self.card(self.page_host)
         self.label(inner, "WINDOWS STARTUP", 9, self.theme["muted"], True).pack(anchor="w")
@@ -3739,6 +5348,23 @@ class DailyFit(tk.Tk):
         self.button(backup_row, "Export backup…", self.export_backup, primary=True).pack(side="left", padx=(0, 4))
         self.button(backup_row, "Restore backup…", self.import_backup).pack(side="left", padx=4)
         self.button(backup_row, "Choose auto-backup folder…", self.choose_backup_folder).pack(side="left", padx=4)
+        retention = tk.Frame(inner, bg=self.theme["panel"])
+        retention.pack(anchor="w", pady=(2, 5))
+        self.label(retention, "Keep automatic daily backups", 9, self.theme["fg"], bg=self.theme["panel"]).pack(side="left")
+        self.backup_retention_var = tk.StringVar(value=str(DATA.get("backup_retention_count", 30)))
+        tk.Entry(retention, textvariable=self.backup_retention_var, width=5, relief="flat",
+                 bg=self.theme["panel2"], fg=self.theme["fg"], insertbackground=self.theme["fg"]).pack(side="left", padx=5, ipady=4)
+        self.label(retention, "files (0 disables cleanup; otherwise 1–365)", 9, self.theme["muted"], bg=self.theme["panel"]).pack(side="left")
+        self.button(retention, "Save retention", self.save_backup_retention).pack(side="left", padx=6)
+        sections_row = tk.Frame(inner, bg=self.theme["panel"])
+        sections_row.pack(anchor="w", pady=(2, 4))
+        self.button(sections_row, "Export chosen data sections…", self.export_selected_data).pack(side="left", padx=(0, 5))
+        self.button(sections_row, "Restore chosen sections…", self.restore_selected_data).pack(side="left", padx=5)
+        data_health = tk.Frame(inner, bg=self.theme["panel"])
+        data_health.pack(anchor="w", pady=(2, 4))
+        self.button(data_health, "Check data health", self.check_data_health).pack(side="left", padx=(0, 5))
+        self.button(data_health, "Verify backup file…", self.verify_backup_file).pack(side="left", padx=5)
+        self.button(data_health, "Export recovery values…", self.export_recovery_values).pack(side="left", padx=5)
         self.button(inner, "Clear all saved app data…", self.clear_all_data).pack(anchor="w", pady=4)
         self.button(inner, "Clear automatic backups…", self.clear_backups).pack(anchor="w", pady=4)
         self.button(inner, "About and open-source notices", self.show_open_source_notices).pack(anchor="w", pady=4)
@@ -3765,6 +5391,7 @@ class DailyFit(tk.Tk):
             "Keyboard shortcuts\n"
             "• Ctrl+K — open quick actions or search local records.\n"
             "• Ctrl+1…Ctrl+9 — open Dashboard, Timetable, Tasks, Study, Habits, History, Trainer, Calendar or Notes.\n"
+            "• Scroll a page with the mouse wheel or a two-finger touchpad swipe. Page Up / Page Down moves one screen; Ctrl+Home / Ctrl+End jumps to the top or bottom.\n"
             "• In Calendar, Alt+Left / Alt+Right moves by the selected calendar view; Alt+Home returns to today.\n\n"
             "Privacy and recovery\n"
             "DailyFit does not upload your notes or planner data. The update checker contacts the public GitHub release page only when it checks for updates. Keep backup files private. If saved data needs repair, DailyFit keeps a safety copy and tells you where to find it."
@@ -3882,6 +5509,74 @@ class DailyFit(tk.Tk):
             stamp = "time unavailable"
         return f"Backup status: {len(backups)} local backup file(s). Latest: {latest.name} ({stamp}). Folder: {folder}"
 
+    def save_backup_retention(self):
+        try:
+            value = int(self.backup_retention_var.get().strip())
+            if not 0 <= value <= 365:
+                raise ValueError
+        except (ValueError, TypeError):
+            messagebox.showerror("Backup retention", "Enter 0 to disable cleanup, or choose 1 to 365 daily backup files.", parent=self)
+            return
+        folder = Path(DATA.get("backup_dir") or BACKUP_DIR)
+        to_remove = prune_daily_backups(folder, value, dry_run=True) if value else 0
+        if to_remove and not messagebox.askyesno("Remove older automatic backups?",
+                f"Keeping {value} dated daily backups would remove {to_remove} older automatic backup file(s). Other named safety copies are kept. Continue?", parent=self):
+            return
+        DATA["backup_retention_count"] = value
+        save_data()
+        removed = prune_daily_backups(folder, value) if value else 0
+        self.backup_status_label.config(text=self.backup_status_text())
+        messagebox.showinfo("Backup retention saved", f"DailyFit will keep up to {value} dated automatic backups. {removed} older automatic backup(s) were removed. Migration, recovery, and other named backup files are kept.", parent=self)
+
+    def check_data_health(self):
+        findings = inspect_data_integrity(DATA)
+        schema = DATA.get("data_schema_version", 0)
+        messagebox.showinfo("Local data health", f"Saved data schema: {schema}\n\n" +
+                            "\n".join(f"• {item}" for item in findings), parent=self)
+
+    def verify_backup_file(self):
+        path = filedialog.askopenfilename(parent=self, title="Verify a DailyFit backup",
+            filetypes=[("JSON backup", "*.json"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            incoming = json.loads(Path(path).read_text(encoding="utf-8"))
+            if not isinstance(incoming, dict) or not any(key in incoming for key in ("weekday_schedule", "tasks", "notes_entries")):
+                raise ValueError("This file does not look like a DailyFit backup.")
+            checked = validate_backup_data(incoming)
+            counts = []
+            for key, title in (("tasks", "tasks"), ("notes_entries", "notes"),
+                               ("habits", "habits"), ("calendar_events", "calendar events"),
+                               ("study_chapters", "study chapters"), ("flashcards", "flashcards")):
+                value = checked.get(key, [])
+                counts.append(f"{title}: {len(value) if isinstance(value, list) else 0}")
+            findings = inspect_data_integrity(checked)
+            quarantine = checked.get("recovery_quarantine", [])
+            issue_count = len(quarantine) if isinstance(quarantine, list) else 0
+            summary = ("Backup JSON is readable.\n" + "\n".join(counts) +
+                       f"\n\nValues needing recovery review: {issue_count}\nData health:\n" +
+                       "\n".join(f"• {item}" for item in findings) + "\n\nNo data was restored or changed.")
+            messagebox.showinfo("Backup verified", summary, parent=self)
+        except (OSError, UnicodeError, ValueError) as exc:
+            messagebox.showerror("Backup verification failed", str(exc), parent=self)
+
+    def export_recovery_values(self):
+        values = DATA.get("recovery_quarantine", [])
+        if not isinstance(values, list) or not values:
+            messagebox.showinfo("Recovery area", "There are no quarantined saved values to export.", parent=self)
+            return
+        path = filedialog.asksaveasfilename(parent=self, title="Export recovered values for review",
+            defaultextension=".json", filetypes=[("JSON file", "*.json")],
+            initialfile=f"DailyFit-recovery-values-{date.today().isoformat()}.json")
+        if not path:
+            return
+        try:
+            atomic_save_json(Path(path), {"format": "DailyFit recovery values", "schema": SCHEMA_VERSION,
+                                          "recovery_values": values})
+            messagebox.showinfo("Recovery values exported", "A review copy was saved. DailyFit has kept the original values in its local recovery area and has not reloaded them into the app.", parent=self)
+        except OSError as exc:
+            messagebox.showerror("Recovery export failed", str(exc), parent=self)
+
     def move_dashboard_card(self, offset):
         selection = self.dashboard_order_list.curselection()
         if not selection:
@@ -3954,10 +5649,19 @@ class DailyFit(tk.Tk):
         self.announce_period_soon("Sample period")
 
     def save_preferences(self):
+        try:
+            study_target = int(self.daily_study_target_var.get().strip())
+            if not 0 <= study_target <= 1440:
+                raise ValueError
+        except (ValueError, TypeError):
+            messagebox.showerror("Study target", "Enter 0 to turn the target off, or a number from 1 to 1440 minutes.", parent=self)
+            return
         DATA["time_format"] = self.time_format_var.get() if self.time_format_var.get() in {"12h", "24h"} else "24h"
         DATA["calendar_language"] = self.language_var.get() if self.language_var.get() in {"en", "ne"} else "ne"
         DATA["week_starts_monday"] = bool(self.week_start_var.get())
         DATA["wellness_enabled"] = bool(self.wellness_var.get())
+        DATA["statistics_enabled"] = bool(self.statistics_enabled_var.get())
+        DATA["daily_study_limit_minutes"] = study_target
         save_data()
         self.show_page(self.current_page)
 
@@ -3984,11 +5688,156 @@ class DailyFit(tk.Tk):
                 if DATA_FILE.exists():
                     target = folder / f"DailyFit-{today}.json"
                     if not target.exists():
-                        shutil.copy2(DATA_FILE, target)
+                        atomic_copy_file(DATA_FILE, target)
+                    retention_count = DATA.get("backup_retention_count", 0)
+                    if isinstance(retention_count, int) and not isinstance(retention_count, bool) and 1 <= retention_count <= 365:
+                        prune_daily_backups(folder, retention_count)
                 self.last_backup_date = today
             except OSError:
                 pass
         self.after(3600000, self.automatic_backup)
+
+    def save_visible_editors(self):
+        if self.current_page == "Notes" and self.notes_dirty:
+            self.save_notes_silent()
+        if self.current_page == "Timetable" and self.schedule_dirty:
+            self.save_schedule()
+            if self.schedule_dirty:
+                return False
+        return True
+
+    def choose_data_sections(self, title, options, on_accept):
+        window = tk.Toplevel(self)
+        window.title(title)
+        window.transient(self)
+        window.geometry("520x500")
+        window.configure(bg=self.theme["bg"])
+        tk.Label(window, text="Choose the data sections to include. Each chosen section will be handled as a whole.",
+                 bg=self.theme["bg"], fg=self.theme["muted"], wraplength=470, justify="left").pack(anchor="w", padx=16, pady=(14, 8))
+        body = tk.Frame(window, bg=self.theme["panel"])
+        body.pack(fill="both", expand=True, padx=16, pady=4)
+        canvas = tk.Canvas(body, bg=self.theme["panel"], highlightthickness=0)
+        scrollbar = ttk.Scrollbar(body, orient="vertical", command=canvas.yview)
+        checklist = tk.Frame(canvas, bg=self.theme["panel"])
+        checklist.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=checklist, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        variables = {}
+        for key, label in options:
+            variable = tk.BooleanVar(value=False)
+            variables[key] = variable
+            tk.Checkbutton(checklist, text=label, variable=variable, bg=self.theme["panel"], fg=self.theme["fg"],
+                           selectcolor=self.theme["panel2"], activebackground=self.theme["panel"],
+                           activeforeground=self.theme["fg"], anchor="w").pack(fill="x", padx=8, pady=2)
+        actions = tk.Frame(window, bg=self.theme["bg"])
+        actions.pack(fill="x", padx=16, pady=(5, 14))
+        self.button(actions, "Select all", lambda: [var.set(True) for var in variables.values()]).pack(side="left")
+        self.button(actions, "Clear", lambda: [var.set(False) for var in variables.values()]).pack(side="left", padx=5)
+
+        def accept():
+            selected = [key for key, variable in variables.items() if variable.get()]
+            if not selected:
+                messagebox.showinfo("Choose data sections", "Select at least one data section.", parent=window)
+                return
+            window.destroy()
+            on_accept(selected)
+
+        self.button(actions, "Continue", accept, primary=True).pack(side="right")
+        self.button(actions, "Cancel", window.destroy).pack(side="right", padx=5)
+
+    def export_selected_data(self):
+        if not self.save_visible_editors():
+            return
+        options = [(key, title) for key, title in DATA_SECTION_LABELS.items()
+                   if key in DATA and isinstance(DATA.get(key), (list, dict))]
+
+        def write_selected(keys):
+            path = filedialog.asksaveasfilename(parent=self, title="Export selected DailyFit sections",
+                defaultextension=".json", filetypes=[("JSON file", "*.json")],
+                initialfile=f"DailyFit-selected-{date.today().isoformat()}.json")
+            if not path:
+                return
+            payload = {"format": "DailyFit selected sections", "data_schema_version": SCHEMA_VERSION,
+                       "sections": keys, "data": {key: DATA[key] for key in keys}}
+            try:
+                atomic_save_json(Path(path), payload)
+                messagebox.showinfo("Selected data exported", f"Exported {len(keys)} selected sections. The file may contain private information; keep it somewhere safe.", parent=self)
+            except OSError as exc:
+                messagebox.showerror("Selected export failed", str(exc), parent=self)
+
+        self.choose_data_sections("Export selected data", options, write_selected)
+
+    def restore_selected_data(self):
+        path = filedialog.askopenfilename(parent=self, title="Choose a DailyFit backup",
+            filetypes=[("JSON backup", "*.json"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            raw = json.loads(Path(path).read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("The selected file is not a DailyFit JSON backup.")
+            source = raw.get("data") if raw.get("format") == "DailyFit selected sections" else raw
+            if not isinstance(source, dict):
+                raise ValueError("The backup's data section is invalid.")
+            validated = validate_backup_data(source)
+            options = [(key, DATA_SECTION_LABELS[key]) for key in DATA_SECTION_LABELS if key in source]
+            if isinstance(source.get("notes"), str) and source.get("notes") and not source.get("notes_entries"):
+                options.append(("notes_entries", DATA_SECTION_LABELS["notes_entries"]))
+            if not options:
+                raise ValueError("The backup does not contain supported data sections.")
+        except (OSError, UnicodeError, ValueError) as exc:
+            messagebox.showerror("Backup not restored", str(exc), parent=self)
+            return
+
+        def apply_selected(keys):
+            counts = []
+            for key in keys:
+                value = validated.get(key)
+                count = len(value) if isinstance(value, (list, dict)) else 1
+                counts.append(f"{DATA_SECTION_LABELS.get(key, key)}: {count}")
+            preview = "These selected sections will replace their current sections:\n\n" + "\n".join(counts)
+            quarantine = validated.get("recovery_quarantine", [])
+            if isinstance(quarantine, list) and quarantine:
+                preview += f"\n\n{len(quarantine)} invalid saved value(s) will be preserved in the recovery area for review."
+            if not messagebox.askyesno("Preview selected restore", preview +
+                    "\n\nDailyFit will make a safety copy first. Continue?", parent=self):
+                return
+            if not self.save_visible_editors():
+                return
+            try:
+                save_data()
+                self.write_backup_copy("before-selective-restore")
+            except OSError as exc:
+                messagebox.showerror("Backup not restored", f"DailyFit could not create the safety copy: {exc}", parent=self)
+                return
+            previous = {key: copy.deepcopy(DATA.get(key)) for key in keys}
+            quarantine = validated.get("recovery_quarantine", [])
+            if isinstance(quarantine, list) and quarantine:
+                previous["recovery_quarantine"] = copy.deepcopy(DATA.get("recovery_quarantine", []))
+            previous_schema = DATA.get("data_schema_version", SCHEMA_VERSION)
+            try:
+                for key in keys:
+                    DATA[key] = copy.deepcopy(validated[key])
+                if isinstance(quarantine, list) and quarantine:
+                    existing_quarantine = DATA.get("recovery_quarantine", [])
+                    if not isinstance(existing_quarantine, list):
+                        existing_quarantine = []
+                    DATA["recovery_quarantine"] = existing_quarantine + copy.deepcopy(quarantine)
+                DATA["data_schema_version"] = SCHEMA_VERSION
+                save_data()
+            except OSError as exc:
+                for key, value in previous.items():
+                    DATA[key] = value
+                DATA["data_schema_version"] = previous_schema
+                messagebox.showerror("Backup not restored", f"DailyFit could not save the selected data. Your current records remain loaded.\n\n{exc}", parent=self)
+                return
+            issue_text = f" {len(quarantine)} questionable value(s) were kept for recovery review." if isinstance(quarantine, list) and quarantine else ""
+            messagebox.showinfo("Selected data restored", f"Restored {len(keys)} selected section(s). Other sections were kept.{issue_text}", parent=self)
+            self.show_page("Dashboard")
+
+        self.choose_data_sections("Restore selected sections", options, apply_selected)
 
     def export_backup(self):
         path = filedialog.asksaveasfilename(parent=self, title="Export DailyFit backup",
@@ -4019,7 +5868,7 @@ class DailyFit(tk.Tk):
             incoming = json.loads(Path(path).read_text(encoding="utf-8"))
             if not isinstance(incoming, dict) or not any(key in incoming for key in ("weekday_schedule", "tasks", "notes_entries")):
                 raise ValueError("This file does not look like a DailyFit backup.")
-            restored = merge_and_validate(DEFAULTS, incoming)
+            restored = validate_backup_data(incoming)
         except (OSError, ValueError) as exc:
             messagebox.showerror("Backup not restored", str(exc), parent=self)
             return
@@ -4053,12 +5902,18 @@ class DailyFit(tk.Tk):
         messagebox.showinfo("Backup restored", "Saved app data was restored.", parent=self)
         self.show_page("Dashboard")
 
-    def write_backup_copy(self):
+    def write_backup_copy(self, label="before-restore"):
         if not DATA_FILE.exists():
             return
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-        target = BACKUP_DIR / f"DailyFit-before-restore-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.json"
-        shutil.copy2(DATA_FILE, target)
+        if label not in {"before-restore", "before-bulk-edit", "before-selective-restore"}:
+            label = "before-restore"
+        target = BACKUP_DIR / f"DailyFit-{label}-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.json"
+        atomic_copy_file(DATA_FILE, target)
+
+    def preserve_before_bulk_edit(self):
+        save_data()
+        self.write_backup_copy("before-bulk-edit")
 
     def clear_all_data(self):
         if not messagebox.askyesno("Clear saved data", "This permanently removes your timetable, notes, tasks, habits, calendar events and tracking logs from this app. Your export and automatic backups are kept. Continue?", parent=self):
@@ -4119,6 +5974,66 @@ class DailyFit(tk.Tk):
         DATA["github_repo"] = repo
         save_data()
         messagebox.showinfo("Saved", "Update repository saved.", parent=self)
+
+    def save_update_preferences(self):
+        channel = self.update_channel_var.get().strip().casefold()
+        if channel not in {"stable", "preview"}:
+            messagebox.showerror("Update channel", "Choose stable or preview.", parent=self)
+            return
+        enabled = bool(self.update_checks_var.get())
+        DATA["update_checks_enabled"] = enabled
+        DATA["update_channel"] = channel
+        save_data()
+        if not enabled:
+            if self.update_timer_id is not None:
+                try:
+                    self.after_cancel(self.update_timer_id)
+                except tk.TclError:
+                    pass
+                self.update_timer_id = None
+        elif not self.safe_mode:
+            self.check_for_updates(silent=True, automatic=True)
+            if self.update_timer_id is None:
+                self.update_timer_id = self.after(6 * 60 * 60 * 1000, self.periodic_update_check)
+        messagebox.showinfo("Update settings saved", "Automatic update checks are " +
+                            ("on." if enabled else "off. Manual checks remain available."), parent=self)
+
+    def show_update_history(self):
+        history = DATA.get("update_history", [])
+        if not isinstance(history, list) or not history:
+            messagebox.showinfo("Update history", f"DailyFit v{APP_VERSION} is installed. No completed in-app updates are recorded yet.", parent=self)
+            return
+        rows = [item for item in reversed(history[-20:]) if isinstance(item, dict)]
+        window = tk.Toplevel(self)
+        window.title("Installed update history")
+        window.geometry("760x460")
+        window.configure(bg=self.theme["bg"])
+        left = tk.Frame(window, bg=self.theme["bg"])
+        left.pack(side="left", fill="y", padx=(14, 5), pady=14)
+        listing = tk.Listbox(left, width=28, exportselection=False, bg=self.theme["panel"], fg=self.theme["fg"], relief="flat")
+        listing.pack(fill="both", expand=True)
+        right = tk.Frame(window, bg=self.theme["bg"])
+        right.pack(side="left", fill="both", expand=True, padx=(5, 14), pady=14)
+        text = tk.Text(right, wrap="word", bg=self.theme["panel"], fg=self.theme["fg"], relief="flat", padx=12, pady=10)
+        text.pack(fill="both", expand=True)
+        for item in rows:
+            listing.insert("end", f"v{item.get('version', 'unknown')} · {item.get('installed_at', 'date unavailable')}")
+
+        def show_selected(_event=None):
+            selected = listing.curselection()
+            if not selected:
+                return
+            item = rows[selected[0]]
+            text.configure(state="normal")
+            text.delete("1.0", "end")
+            text.insert("1.0", str(item.get("notes", "No release notes were saved for this version.")))
+            text.configure(state="disabled")
+
+        listing.bind("<<ListboxSelect>>", show_selected)
+        if rows:
+            listing.selection_set(0)
+            show_selected()
+        self.button(window, "Close", window.destroy).pack(anchor="e", padx=14, pady=(0, 12))
 
     def enable_startup(self):
         if sys.platform != "win32" or not getattr(sys, "frozen", False):
@@ -4265,6 +6180,13 @@ class DailyFit(tk.Tk):
         self.destroy()
 
     def show_notification(self, title, message, sound=True):
+        history = DATA.setdefault("reminder_history", [])
+        if not isinstance(history, list):
+            history = DATA["reminder_history"] = []
+        history.append({"at": datetime.now().isoformat(timespec="seconds"),
+                        "title": str(title)[:120], "message": str(message)[:400]})
+        DATA["reminder_history"] = history[-500:]
+        save_data()
         try:
             from winotify import Notification, audio
             toast = Notification(app_id="DailyFit", title=title, msg=message, duration="short")
@@ -4336,6 +6258,14 @@ class DailyFit(tk.Tk):
         try:
             now = datetime.now()
             if DATA.get("reminders_enabled", True) and not self.is_quiet_now(now):
+                snoozes = DATA.setdefault("reminder_snoozes", {})
+                if isinstance(snoozes, dict):
+                    for key, value in list(snoozes.items()):
+                        try:
+                            if datetime.fromisoformat(str(value)) < now - timedelta(days=7):
+                                snoozes.pop(key, None)
+                        except (TypeError, ValueError):
+                            snoozes.pop(key, None)
                 current = now.strftime("%H:%M")
                 lead = max(0, min(60, int(DATA.get("period_alert_minutes", 5) or 0)))
                 lead_clock = (now + timedelta(minutes=lead)).strftime("%H:%M")
@@ -4352,8 +6282,29 @@ class DailyFit(tk.Tk):
                         self.reminded.add(event_id)
                         self.show_notification("DailyFit • Next session", f"Your next session: {activity}")
                 for task in DATA.get("tasks", []):
+                    if not isinstance(task, dict):
+                        continue
+                    snooze_id = f"task_snooze_{task.get('id', '')}"
+                    if task.get("status") == "Done" or task.get("archived"):
+                        DATA.setdefault("reminder_snoozes", {}).pop(snooze_id, None)
+                        continue
+                    snooze_text = DATA.setdefault("reminder_snoozes", {}).get(snooze_id)
+                    if snooze_text:
+                        try:
+                            snooze_at = datetime.fromisoformat(str(snooze_text))
+                        except (TypeError, ValueError):
+                            DATA["reminder_snoozes"].pop(snooze_id, None)
+                            snooze_at = None
+                        if snooze_at and now >= snooze_at:
+                            DATA["reminder_snoozes"].pop(snooze_id, None)
+                            if snooze_id not in self.reminded:
+                                self.reminded.add(snooze_id)
+                                self.show_notification("DailyFit • Task reminder", task.get("title", "A task is waiting."))
+                            continue
+                        if snooze_at:
+                            continue
                     reminder_id = f"task_{task.get('id')}_{day_key()}"
-                    if (task.get("status") != "Done" and task.get("due") == day_key()
+                    if (task.get("due") == day_key()
                             and task.get("reminder_time") == current and reminder_id not in self.reminded):
                         self.reminded.add(reminder_id)
                         self.show_notification("DailyFit • Task due", task.get("title", "A task is due today."))
@@ -4362,6 +6313,17 @@ class DailyFit(tk.Tk):
                     if note.get("due") == day_key() and current == "09:00" and reminder_id not in self.reminded:
                         self.reminded.add(reminder_id)
                         self.show_notification("DailyFit • Note due", note.get("title", "A note is due today."))
+                today_habits = DATA.get("habit_logs", {}).get(day_key(), {})
+                for habit in DATA.get("habits", []):
+                    if not isinstance(habit, dict) or not habit.get("active", True):
+                        continue
+                    habit_id = str(habit.get("id", ""))
+                    habit_reminder = DATA.get("habit_reminders", {}).get(habit_id)
+                    reminder_id = f"habit_{habit_id}_{day_key()}"
+                    if (habit_reminder == current and not today_habits.get(habit_id)
+                            and reminder_id not in self.reminded):
+                        self.reminded.add(reminder_id)
+                        self.show_notification("DailyFit • Habit reminder", f"Optional reminder: {habit.get('name', 'check your habit')}")
                 self.remind_calendar_events(now, current)
                 if (DATA.get("wellness_enabled", True)
                         and DATA.get("exercise_reminder_enabled")
@@ -4377,6 +6339,38 @@ class DailyFit(tk.Tk):
         except Exception:
             pass
         self.after(15000, self.reminder_tick)
+
+    def show_reminder_history(self):
+        rows = DATA.get("reminder_history", [])
+        if not isinstance(rows, list) or not rows:
+            messagebox.showinfo("Reminder history", "No reminders have been recorded yet.", parent=self)
+            return
+        window = tk.Toplevel(self)
+        window.title("Recent reminders")
+        window.geometry("620x440")
+        window.configure(bg=self.theme["bg"])
+        frame = tk.Frame(window, bg=self.theme["bg"])
+        frame.pack(fill="both", expand=True, padx=14, pady=14)
+        listing = tk.Listbox(frame, bg=self.theme["panel"], fg=self.theme["fg"],
+                             selectbackground=self.theme["accent"], relief="flat", height=18)
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=listing.yview)
+        listing.configure(yscrollcommand=scroll.set)
+        listing.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        for item in reversed(rows[-200:]):
+            if isinstance(item, dict):
+                listing.insert("end", f"{item.get('at', '')} · {item.get('title', 'Reminder')} — {item.get('message', '')}")
+        self.button(window, "Close", window.destroy).pack(anchor="e", padx=14, pady=(0, 12))
+
+    def clear_reminder_history(self):
+        if not DATA.get("reminder_history"):
+            messagebox.showinfo("Reminder history", "There is no reminder history to clear.", parent=self)
+            return
+        if not messagebox.askyesno("Clear reminder history", "Remove the locally saved list of recent notifications? This does not change tasks or reminders.", parent=self):
+            return
+        DATA["reminder_history"] = []
+        save_data()
+        messagebox.showinfo("Reminder history cleared", "The recent notification list was removed.", parent=self)
 
     def is_quiet_now(self, now):
         quiet = DATA.get("quiet_hours", {})
@@ -4404,6 +6398,8 @@ class DailyFit(tk.Tk):
                     matches = today >= start and today.day == start.day
                 elif repeat == "Yearly":
                     matches = today >= start and (today.month, today.day) == (start.month, start.day)
+                if today.isoformat() in event.get("exceptions", []):
+                    matches = False
                 if not matches or not event.get("reminder_minutes"):
                     continue
                 event_time = event.get("time") or "09:00"
@@ -4440,10 +6436,15 @@ class DailyFit(tk.Tk):
             self.show_notification("DailyFit • Optional", "Take a screen break or drink water if you want.")
 
     def periodic_update_check(self):
+        self.update_timer_id = None
+        if self.safe_mode or not DATA.get("update_checks_enabled", True):
+            return
         self.check_for_updates(silent=True, automatic=True)
-        self.after(6 * 60 * 60 * 1000, self.periodic_update_check)
+        self.update_timer_id = self.after(6 * 60 * 60 * 1000, self.periodic_update_check)
 
     def check_for_updates(self, silent=False, automatic=False):
+        if automatic and (self.safe_mode or not DATA.get("update_checks_enabled", True)):
+            return
         repo = DATA.get("github_repo", "").strip()
         if not repo:
             if not silent:
@@ -4456,12 +6457,21 @@ class DailyFit(tk.Tk):
 
         def worker():
             try:
-                url = f"https://api.github.com/repos/{repo}/releases/latest"
-                req = urllib.request.Request(url, headers={
+                channel = DATA.get("update_channel", "stable")
+                endpoint = (f"https://api.github.com/repos/{repo}/releases?per_page=20"
+                            if channel == "preview" else
+                            f"https://api.github.com/repos/{repo}/releases/latest")
+                req = urllib.request.Request(endpoint, headers={
                     "Accept": "application/vnd.github+json", "User-Agent": "DailyFit-Updater"
                 })
                 with urllib.request.urlopen(req, timeout=15) as response:
                     release = json.loads(response.read(1_000_001).decode("utf-8"))
+                if channel == "preview":
+                    if not isinstance(release, list):
+                        raise ValueError("GitHub returned an invalid release list.")
+                    published = [item for item in release if isinstance(item, dict) and not item.get("draft")]
+                    previews = [item for item in published if item.get("prerelease")]
+                    release = max(previews or published, key=lambda item: str(item.get("published_at", "")), default=None)
                 if not isinstance(release, dict):
                     raise ValueError("GitHub returned an invalid release record.")
                 raw_tag = str(release.get("tag_name", ""))
@@ -4471,15 +6481,20 @@ class DailyFit(tk.Tk):
                 if latest <= installed:
                     result = ("current", tag)
                 else:
-                    assets = {a.get("name"): a.get("browser_download_url")
-                              for a in release.get("assets", []) if isinstance(a, dict)}
-                    exe_url = assets.get("DailyFit.exe")
-                    hash_url = assets.get("DailyFit.exe.sha256")
+                    assets = {a.get("name"): a for a in release.get("assets", []) if isinstance(a, dict)}
+                    exe_asset = assets.get("DailyFit.exe", {})
+                    hash_asset = assets.get("DailyFit.exe.sha256", {})
+                    exe_url = exe_asset.get("browser_download_url")
+                    hash_url = hash_asset.get("browser_download_url")
+                    try:
+                        download_size = max(0, min(256 * 1024 * 1024, int(exe_asset.get("size", 0))))
+                    except (TypeError, ValueError, OverflowError):
+                        download_size = 0
                     release_notes = str(release.get("body", "")).strip()[:4000]
                     if not exe_url or not hash_url:
                         result = ("missing_assets", tag)
                     else:
-                        result = ("available", tag, exe_url, hash_url, release_notes)
+                        result = ("available", tag, exe_url, hash_url, release_notes, download_size)
             except Exception as exc:
                 result = ("error", str(exc))
             try:
@@ -4489,6 +6504,8 @@ class DailyFit(tk.Tk):
         threading.Thread(target=worker, daemon=True).start()
 
     def handle_update_result(self, result, silent, automatic=False):
+        if automatic and (self.safe_mode or not DATA.get("update_checks_enabled", True)):
+            return
         status = result[0]
         if status == "current":
             if not silent:
@@ -4498,12 +6515,14 @@ class DailyFit(tk.Tk):
                 messagebox.showwarning("Release not ready",
                     f"GitHub has release {result[1]}, but it does not contain the EXE and SHA-256 files yet.", parent=self)
         elif status == "available":
+            download_size = result[5] if len(result) > 5 else 0
+            size_text = f"Download size: {download_size / (1024 * 1024):.1f} MB.\n\n" if download_size else ""
             if not getattr(sys, "frozen", False) or sys.platform != "win32":
                 if not silent:
                     messagebox.showinfo("Update available",
-                        f"Version {result[1]} is available. Install the Windows EXE build to enable one-click self-updating.\n\n{result[4]}", parent=self)
+                        f"Version {result[1]} is available. {size_text}Install the Windows EXE build to enable one-click self-updating.\n\n{result[4]}", parent=self)
                 return
-            prompt = (f"DailyFit v{result[1]} is available. Download and install it now?\n\n"
+            prompt = (f"DailyFit v{result[1]} is available. {size_text}Download and install it now?\n\n"
                       f"The app will keep a copy of the current EXE and restore it if the replacement fails.\n\n{result[4]}")
             # Even background checks must ask before downloading or replacing the EXE.
             if not messagebox.askyesno("Update available", prompt, parent=self):
@@ -4517,8 +6536,16 @@ class DailyFit(tk.Tk):
         version = str(DATA.get("pending_release_version", ""))
         DATA["pending_release_notes"] = ""
         DATA["pending_release_version"] = ""
+        if version and version == APP_VERSION:
+            history = DATA.get("update_history", [])
+            if not isinstance(history, list):
+                history = []
+            if not any(isinstance(item, dict) and item.get("version") == version for item in history):
+                history.append({"version": version, "installed_at": datetime.now().isoformat(timespec="minutes"),
+                                "notes": notes[:4000]})
+            DATA["update_history"] = history[-50:]
         save_data()
-        if notes:
+        if notes and version == APP_VERSION:
             messagebox.showinfo(f"DailyFit v{version} update notes", notes, parent=self)
 
     def download_and_apply_update(self, tag, exe_url, hash_url, release_notes=""):

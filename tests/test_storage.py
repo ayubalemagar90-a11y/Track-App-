@@ -3,7 +3,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from dailyfit_storage import atomic_save_json, load_json_with_recovery, merge_and_validate
+from dailyfit_storage import (SCHEMA_VERSION, atomic_copy_file, atomic_save_json, inspect_data_integrity,
+                              load_json_with_recovery, merge_and_validate, prune_daily_backups)
 
 
 DEFAULTS = {
@@ -13,6 +14,8 @@ DEFAULTS = {
     "activities": ["Water (mL)"],
     "study_subjects": [],
     "exam_results": [],
+    "reminder_history": [],
+    "update_history": [],
     "weekday_schedule": ["08:00 | Study"],
 }
 
@@ -50,6 +53,17 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"note": "नेपाली note"})
             self.assertEqual(list(path.parent.glob("*.tmp")), [])
 
+    def test_atomic_copy_preserves_exact_source_bytes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "source.json"
+            target = root / "nested" / "safety-copy.json"
+            content = b'{"note":"\xe0\xa4\xa8\xe0\xa5\x87\xe0\xa4\xaa\xe0\xa4\xbe\xe0\xa4\xb2\xe0\xa5\x80"}\n'
+            source.write_bytes(content)
+            atomic_copy_file(source, target)
+            self.assertEqual(target.read_bytes(), content)
+            self.assertEqual(list(target.parent.glob("*.tmp")), [])
+
     def test_corrupt_file_is_preserved_and_valid_backup_is_restored(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -81,7 +95,7 @@ class StorageTests(unittest.TestCase):
             data, notice = load_json_with_recovery(data_file, backup_dir, DEFAULTS)
 
             self.assertEqual(data["custom"], "keep me")
-            self.assertEqual(data["data_schema_version"], 2)
+            self.assertEqual(data["data_schema_version"], SCHEMA_VERSION)
             self.assertIn("safety copy", notice)
             copies = list(backup_dir.glob("DailyFit-before-migration-*.json"))
             self.assertEqual(len(copies), 1)
@@ -95,6 +109,64 @@ class StorageTests(unittest.TestCase):
         merged = merge_and_validate(DEFAULTS, saved)
         self.assertEqual(merged["weekday_schedule"], saved["weekday_schedule"])
         self.assertEqual(merged["activities"], saved["activities"])
+
+    def test_nested_dates_and_list_items_are_quarantined(self):
+        merged = merge_and_validate({"tasks": [], "calendar_events": [], "calendar_categories": ["Other"]}, {
+            "tasks": [{"id": "one", "depends_on": ["two", 7],
+                       "subtasks": [{"title": "Read", "done": False, "due": 20261208}]}],
+            "calendar_events": [{"id": "event", "date": "2026-12-08", "exceptions": ["2026-12-09", 4]}],
+            "calendar_categories": ["School", False],
+        })
+        self.assertEqual(merged["tasks"][0]["depends_on"], ["two"])
+        self.assertNotIn("due", merged["tasks"][0]["subtasks"][0])
+        self.assertEqual(merged["calendar_events"][0]["exceptions"], ["2026-12-09"])
+        self.assertEqual(merged["calendar_categories"], ["School"])
+        self.assertEqual(len(merged["recovery_quarantine"]), 4)
+
+    def test_reminder_and_update_history_records_are_validated(self):
+        merged = merge_and_validate(DEFAULTS, {
+            "reminder_history": [{"at": "2026-12-08T10:00:00", "title": "Task due", "message": "Read"},
+                                 {"at": 42, "title": "Bad", "message": "Bad"}],
+            "update_history": [{"version": "0.5.0", "installed_at": "2026-12-08T10:00", "notes": "Ready"},
+                               {"version": [], "notes": "bad"}],
+        })
+        self.assertEqual(len(merged["reminder_history"]), 2)
+        self.assertNotIn("at", merged["reminder_history"][1])
+        self.assertEqual(merged["update_history"][1], {"notes": "bad"})
+        self.assertEqual(len(merged["recovery_quarantine"]), 2)
+
+    def test_integrity_scan_reports_safe_findings_without_mutating_records(self):
+        saved = {"tasks": [{"id": "same", "title": "Private title", "due": "not-a-date"},
+                           {"id": "same", "title": "Private title"}],
+                 "recovery_quarantine": [{"key": "tasks[0].due", "value": "secret"}]}
+        before = json.dumps(saved, sort_keys=True)
+        findings = inspect_data_integrity(saved)
+        joined = " ".join(findings)
+        self.assertIn("duplicate record IDs", joined)
+        self.assertIn("invalid due date", joined)
+        self.assertIn("need review", joined)
+        self.assertNotIn("Private title", joined)
+        self.assertEqual(json.dumps(saved, sort_keys=True), before)
+
+    def test_backup_retention_removes_only_old_dated_automatic_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for day in ("2026-12-01", "2026-12-02", "2026-12-03"):
+                (root / f"DailyFit-{day}.json").write_text("{}", encoding="utf-8")
+            protected = (root / "DailyFit-before-migration-2026.json")
+            protected.write_text("{}", encoding="utf-8")
+            invalid_date = root / "DailyFit-2026-02-31.json"
+            invalid_date.write_text("{}", encoding="utf-8")
+
+            self.assertEqual(prune_daily_backups(root, 2, dry_run=True), 1)
+            self.assertTrue((root / "DailyFit-2026-12-01.json").exists())
+            removed = prune_daily_backups(root, 2)
+
+            self.assertEqual(removed, 1)
+            self.assertFalse((root / "DailyFit-2026-12-01.json").exists())
+            self.assertTrue((root / "DailyFit-2026-12-03.json").exists())
+            self.assertTrue(protected.exists())
+            self.assertTrue(invalid_date.exists())
 
 
 if __name__ == "__main__":

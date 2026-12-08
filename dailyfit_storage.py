@@ -5,34 +5,59 @@ import copy
 import json
 import math
 import os
+import re
 import shutil
 import tempfile
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4
 
 _RECORD_FIELD_TYPES: dict[str, dict[str, Any]] = {
     "tasks": {"id": str, "title": str, "due": str, "subject": str, "priority": str,
               "status": str, "subtasks": list, "tags": str, "reminder_time": str,
-              "repeat": str, "repeat_spawned": bool, "archived": bool},
-    "task_templates": {"title": str, "subject": str, "priority": str},
-    "habits": {"id": str, "name": str, "days": list, "active": bool},
+              "repeat": str, "repeat_spawned": bool, "archived": bool,
+              "completed_at": str, "estimate_minutes": int, "actual_minutes": int,
+              "project": str, "milestone": str, "depends_on": list, "exam_time": str,
+              "file_link": str, "scheduled_start": str, "duration_minutes": int,
+              "study_chapter_id": str, "pinned": bool, "skip_next_repeat": bool,
+              "created_at": str},
+    "task_templates": {"title": str, "subject": str, "priority": str, "project": str,
+                       "estimate_minutes": int},
+    "task_views": {"name": str, "filter": str, "query": str},
+    "habits": {"id": str, "name": str, "days": list, "active": bool, "paused": bool},
     "calendar_events": {"id": str, "title": str, "date": str, "time": str,
                         "description": str, "all_day": bool, "repeat": str,
-                        "reminder_minutes": int, "color": str},
+                        "reminder_minutes": int, "color": str, "category": str,
+                        "exceptions": list},
     "notes_entries": {"id": str, "title": str, "category": str, "tags": str,
-                       "body": str, "date": str, "due": str, "pinned": bool, "archived": bool},
+                       "body": str, "date": str, "due": str, "pinned": bool, "archived": bool,
+                       "history": list},
     "daily_goals": {"id": str, "title": str, "date": str, "done": bool},
     "weekly_goals": {"id": str, "title": str, "week": str, "done": bool},
-    "study_chapters": {"id": str, "subject": str, "title": str, "done": bool},
+    "study_chapters": {"id": str, "subject": str, "title": str, "done": bool,
+                        "difficulty": str, "confidence": int, "last_reviewed": str,
+                        "review_interval": int, "next_review": str, "related": list},
+    "flashcards": {"id": str, "subject": str, "question": str, "answer": str,
+                   "difficulty": str, "last_reviewed": str, "next_review": str,
+                   "interval_days": int, "streak": int},
+    "study_resources": {"id": str, "subject": str, "title": str, "path": str, "kind": str},
     "exam_results": {"id": str, "title": str, "subject": str, "date": str, "score": float, "maximum": float},
     "counter_history": {"date": str, "time": str, "name": str, "delta": int, "before": int, "after": int},
+    "reminder_history": {"at": str, "title": str, "message": str},
+    "update_history": {"version": str, "installed_at": str, "notes": str},
 }
 _STRING_LIST_KEYS = {
-    "activities", "study_subjects", "weekday_schedule", "home_schedule", "weekend_schedule",
-    "holiday_schedule", "school_closures", "dashboard_order", "completed_schedule",
+    "activities", "study_subjects", "task_categories", "weekday_schedule", "home_schedule", "weekend_schedule",
+    "holiday_schedule", "school_closures", "dashboard_order", "completed_schedule", "calendar_categories",
+}
+
+_RECORD_DATE_FIELDS = {
+    "tasks": ("due",), "calendar_events": ("date",),
+    "notes_entries": ("date", "due"), "daily_goals": ("date",),
+    "study_chapters": ("last_reviewed", "next_review"),
+    "flashcards": ("last_reviewed", "next_review"), "exam_results": ("date",),
 }
 
 
@@ -124,8 +149,44 @@ def merge_and_validate(defaults: dict[str, Any], raw: Any) -> dict[str, Any]:
                             if "done" in clean_subtask and not isinstance(clean_subtask["done"], bool):
                                 quarantine.append({"key": f"tasks[{index}].subtasks[{sub_index}].done",
                                                    "reason": "unexpected subtask field type", "value": clean_subtask.pop("done")})
+                            if "due" in clean_subtask and not isinstance(clean_subtask["due"], str):
+                                quarantine.append({"key": f"tasks[{index}].subtasks[{sub_index}].due",
+                                                   "reason": "unexpected subtask field type", "value": clean_subtask.pop("due")})
                             subtasks.append(clean_subtask)
                         record["subtasks"] = subtasks
+                    if key == "tasks" and isinstance(record.get("depends_on"), list):
+                        dependencies = []
+                        for dep_index, dependency in enumerate(record["depends_on"]):
+                            if isinstance(dependency, str):
+                                dependencies.append(dependency)
+                            else:
+                                quarantine.append({"key": f"tasks[{index}].depends_on[{dep_index}]",
+                                                   "reason": "dependency is not text", "value": dependency})
+                        record["depends_on"] = dependencies
+                    if key == "calendar_events" and isinstance(record.get("exceptions"), list):
+                        exceptions = []
+                        for exception_index, exception in enumerate(record["exceptions"]):
+                            if isinstance(exception, str):
+                                exceptions.append(exception)
+                            else:
+                                quarantine.append({"key": f"calendar_events[{index}].exceptions[{exception_index}]",
+                                                   "reason": "exception date is not text", "value": exception})
+                        record["exceptions"] = exceptions
+                    if key == "notes_entries" and isinstance(record.get("history"), list):
+                        history = []
+                        for history_index, version in enumerate(record["history"]):
+                            if not isinstance(version, dict):
+                                quarantine.append({"key": f"notes_entries[{index}].history[{history_index}]",
+                                                   "reason": "note history entry is not an object", "value": version})
+                                continue
+                            clean_version = copy.deepcopy(version)
+                            for field in ("saved_at", "body"):
+                                if field in clean_version and not isinstance(clean_version[field], str):
+                                    quarantine.append({"key": f"notes_entries[{index}].history[{history_index}].{field}",
+                                                       "reason": "unexpected note history field type",
+                                                       "value": clean_version.pop(field)})
+                            history.append(clean_version)
+                        record["history"] = history
                     valid_items.append(record)
                 result[key] = valid_items
             else:
@@ -137,6 +198,83 @@ def merge_and_validate(defaults: dict[str, Any], raw: Any) -> dict[str, Any]:
         existing_quarantine = []
     result["recovery_quarantine"] = existing_quarantine + quarantine
     return result
+
+
+def inspect_data_integrity(data: dict[str, Any]) -> list[str]:
+    """Return privacy-safe data-health findings without changing saved records."""
+    if not isinstance(data, dict):
+        return ["Saved data is not a JSON object."]
+    findings: list[str] = []
+    for key, records in _RECORD_FIELD_TYPES.items():
+        value = data.get(key, [])
+        if not isinstance(value, list):
+            findings.append(f"{key}: expected a list of records.")
+            continue
+        seen: set[str] = set()
+        for index, record in enumerate(value):
+            if not isinstance(record, dict):
+                findings.append(f"{key}: {len(value) - index} non-record item(s) found.")
+                break
+            identifier = record.get("id")
+            if identifier is not None:
+                if not isinstance(identifier, str):
+                    findings.append(f"{key}: record {index + 1} has a non-text ID.")
+                elif identifier in seen:
+                    findings.append(f"{key}: duplicate record IDs found.")
+                else:
+                    seen.add(identifier)
+            for field in _RECORD_DATE_FIELDS.get(key, ()):
+                raw_date = record.get(field)
+                if raw_date in (None, ""):
+                    continue
+                try:
+                    date.fromisoformat(str(raw_date))
+                except (TypeError, ValueError):
+                    findings.append(f"{key}: invalid {field} date found.")
+                    break
+    tasks = data.get("tasks", [])
+    if isinstance(tasks, list):
+        task_ids = {str(item.get("id")) for item in tasks if isinstance(item, dict) and item.get("id")}
+        for task in tasks:
+            if not isinstance(task, dict) or not isinstance(task.get("depends_on", []), list):
+                continue
+            if any(str(item) not in task_ids for item in task.get("depends_on", [])):
+                findings.append("tasks: one or more dependencies point to missing tasks.")
+                break
+        quarantined = data.get("recovery_quarantine", [])
+        if isinstance(quarantined, list) and quarantined:
+            findings.append(f"Recovery area: {len(quarantined)} saved value(s) need review.")
+    if not findings:
+        findings.append("No structural or date problems were found in the checked records.")
+    return list(dict.fromkeys(findings))
+
+
+def prune_daily_backups(folder: Path, keep_count: int, dry_run: bool = False) -> int:
+    """Keep the newest dated automatic backups; never remove other backup files."""
+    keep_count = max(1, min(365, int(keep_count)))
+    folder = Path(folder)
+    if not folder.is_dir():
+        return 0
+    candidates = []
+    for path in folder.iterdir():
+        if not path.is_file() or not re.fullmatch(r"DailyFit-\d{4}-\d{2}-\d{2}\.json", path.name):
+            continue
+        try:
+            backup_day = date.fromisoformat(path.stem.removeprefix("DailyFit-"))
+            candidates.append((backup_day, path.stat().st_mtime, path))
+        except (OSError, ValueError):
+            continue
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    if dry_run:
+        return max(0, len(candidates) - keep_count)
+    removed = 0
+    for _backup_day, _modified, path in candidates[keep_count:]:
+        try:
+            path.unlink()
+            removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def atomic_save_json(path: Path, data: dict[str, Any]) -> None:
@@ -154,6 +292,29 @@ def atomic_save_json(path: Path, data: dict[str, Any]) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temp_name, path)
+    except Exception:
+        if temp_name:
+            try:
+                Path(temp_name).unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def atomic_copy_file(source: Path, destination: Path) -> None:
+    """Copy a safety file by replacing its destination only after all bytes are written."""
+    source, destination = Path(source), Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temp_name: str | None = None
+    try:
+        with source.open("rb") as incoming, tempfile.NamedTemporaryFile(
+                mode="wb", dir=destination.parent, prefix=f".{destination.name}.",
+                suffix=".tmp", delete=False) as outgoing:
+            temp_name = outgoing.name
+            shutil.copyfileobj(incoming, outgoing, length=1024 * 1024)
+            outgoing.flush()
+            os.fsync(outgoing.fileno())
+        os.replace(temp_name, destination)
     except Exception:
         if temp_name:
             try:
@@ -191,7 +352,7 @@ def load_json_with_recovery(
             try:
                 backup_dir.mkdir(parents=True, exist_ok=True)
                 preserved = backup_dir / f"DailyFit-corrupt-{_timestamp()}.json"
-                shutil.copy2(data_file, preserved)
+                atomic_copy_file(data_file, preserved)
             except OSError:
                 # A failed preservation is surfaced in the recovery notice; the source
                 # remains untouched and recovery continues from any valid backup.
@@ -249,7 +410,7 @@ def load_json_with_recovery(
         try:
             backup_dir.mkdir(parents=True, exist_ok=True)
             migration_copy = backup_dir / f"DailyFit-before-migration-{_timestamp()}.json"
-            shutil.copy2(data_file, migration_copy)
+            atomic_copy_file(data_file, migration_copy)
             notice = (notice + " " if notice else "") + "A safety copy was saved before updating the data format."
         except OSError as exc:
             notice = (notice + " " if notice else "") + f"Data format migration was skipped because a safety copy failed: {exc}"

@@ -4,7 +4,7 @@ DailyFit is a free Windows routine, study, calendar, and personal-tracking app. 
 
 ## Features
 
-See [FEATURES.md](FEATURES.md) for the existing 50-feature checklist and [ROADMAP-100.md](ROADMAP-100.md) for the full 100-item implementation crosswalk and its scope notes.
+See [FEATURES.md](FEATURES.md) for the existing feature checklist, [ROADMAP-100.md](ROADMAP-100.md) for items 1–100, and [ROADMAP-300.md](ROADMAP-300.md) for the full status crosswalk of items 101–300.
 
 - Offline Bikram Sambat month, week, and day calendar views with matching Gregorian dates, Nepali or English labels, tithi, festivals, and holiday markers.
 - Personal calendar events with descriptions, all-day or timed entries, recurrence, reminders, and school-closure or one-day timetable overrides.
@@ -26,6 +26,12 @@ See [FEATURES.md](FEATURES.md) for the existing 50-feature checklist and [ROADMA
 - Dark, light, and ocean themes; 12/24-hour display; configurable week start; quiet hours; and Windows startup option.
 - Automatic daily backups, manual export/restore, data clearing controls, update notes, and release update checks.
 - Study workspace for subjects, chapter completion, exam dates and marks, subject progress, plus today/7-day/month-to-date study summaries.
+- Live local clock and exam countdown; mouse-wheel, two-finger touchpad, Page Up/Down, and Ctrl+Home/End scrolling.
+- Spaced topic reviews, offline flashcards, weak-topic task drafts, study-session notes, attempt comparisons, and optional focus-to-break prompts.
+- Task risk and dependency tools, priority matrix, capacity what-if preview, and generated weak-topic review tasks.
+- Calendar ICS exchange, school closure CSV import, term dates, print view, and repeating-event skips.
+- Selective JSON export/restore, backup verification, local integrity checks, opt-in backup cleanup, and notification history.
+- Stable/preview updater channels, automatic-check controls, file-size display, SHA-256 validation, and local update history.
 - Subject-linked timetable blocks, a lightweight subject-progress chart, editable Ctrl+1…Ctrl+9 page shortcuts, and an optional always-on-top compact study widget.
 - Focus timer presets (15, 25, 45, 60 minutes) with optional subject labels saved into study-session history.
 - Calendar events can be color-coded, duplicated to another date, and exported as CSV.
@@ -41,7 +47,7 @@ The calendar uses `nepdate-core` and `nepdate-patro`, distributed under the MIT 
 
 ## Privacy
 
-Notes, tasks, timetable, habits, calendar events, and personal logs are stored in `%LOCALAPPDATA%\DailyFit\data.json`. The app does not upload them. The updater checks the public GitHub Releases page for DailyFit and downloads a Windows EXE and its SHA-256 checksum when a new version is available. The checksum detects a damaged download; because both files come from the same release, it does not prove who published them. That update check needs an internet connection; everyday planning and the bundled calendar work offline.
+Notes, tasks, timetable, habits, calendar events, reminder history, and personal logs are stored in `%LOCALAPPDATA%\DailyFit\data.json`. The app does not upload them. Automatic update checks are off on a fresh install; you can turn them on in Settings or check manually. Update checks need an internet connection, while everyday planning and the bundled calendar work offline. The updater downloads a Windows EXE and its SHA-256 checksum. The checksum detects a damaged download; because both files come from the same release, it does not prove who published them.
 
 ## Run from source
 
@@ -72,7 +78,7 @@ The published Windows release is a single EXE and does not require Python to be 
 
 The public repository's GitHub Actions workflow builds the Windows EXE and setup installer when a release is published, then attaches both files with SHA-256 checksums. The installer uses NSIS, which is open source and free to use. The app and its everyday calendar do not require a paid service.
 
-The installed app defaults its update source to `ayubalemagar90-a11y/Track-App-`. It checks at startup and periodically, verifies the downloaded EXE with SHA-256, applies the update, and shows the release notes on restart. Settings lets you check manually or edit the public repository name. Automatic updating requires internet and a public GitHub release; the setup installer is for first install, repair, or choosing install options.
+The installed app defaults its update source to `ayubalemagar90-a11y/Track-App-`. Automatic checks are off until enabled in Settings; when enabled, DailyFit checks at startup and periodically. You can always check manually. Before an update, DailyFit shows the release notes and file size, asks before downloading, verifies the EXE with SHA-256, and keeps a rollback copy. The setup installer is for first install, repair, or choosing install options.
 
 Automatic checks only notify about an update. DailyFit asks before downloading or installing it. The download can be cancelled; the checksum and release version are validated; the running EXE is copied aside and restored if the replacement does not start.
 
@@ -81,7 +87,7 @@ Automatic checks only notify about an update. DailyFit asks before downloading o
 Run the offline tests and syntax checks on Windows with:
 
 ```powershell
-py -m py_compile dailyfit.py dailyfit_storage.py dailyfit_study.py
+py -m py_compile dailyfit.py dailyfit_storage.py dailyfit_study.py dailyfit_advanced.py
 py -m unittest discover -s tests -v
 ```
 
