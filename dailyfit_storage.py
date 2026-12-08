@@ -12,7 +12,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _RECORD_FIELD_TYPES: dict[str, dict[str, Any]] = {
     "tasks": {"id": str, "title": str, "due": str, "subject": str, "priority": str,
@@ -44,6 +44,7 @@ _RECORD_FIELD_TYPES: dict[str, dict[str, Any]] = {
                    "interval_days": int, "streak": int},
     "study_resources": {"id": str, "subject": str, "title": str, "path": str, "kind": str},
     "exam_results": {"id": str, "title": str, "subject": str, "date": str, "score": float, "maximum": float},
+    "exam_countdowns": {"id": str, "title": str, "date": str, "exam_time": str, "created_at": str},
     "counter_history": {"date": str, "time": str, "name": str, "delta": int, "before": int, "after": int},
     "reminder_history": {"at": str, "title": str, "message": str},
     "update_history": {"version": str, "installed_at": str, "notes": str},
@@ -54,7 +55,7 @@ _STRING_LIST_KEYS = {
 }
 
 _RECORD_DATE_FIELDS = {
-    "tasks": ("due",), "calendar_events": ("date",),
+    "tasks": ("due",), "calendar_events": ("date",), "exam_countdowns": ("date",),
     "notes_entries": ("date", "due"), "daily_goals": ("date",),
     "study_chapters": ("last_reviewed", "next_review"),
     "flashcards": ("last_reviewed", "next_review"), "exam_results": ("date",),

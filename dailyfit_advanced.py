@@ -23,15 +23,32 @@ def exam_countdown(due: str, exam_time: str = "", now: datetime | None = None) -
             return None
         target = datetime.combine(exam_day, parsed_time)
         seconds = int((target - current).total_seconds())
-        return {"target": target, "seconds": seconds, "days": max(0, seconds) // 86400,
-                "hours": (abs(seconds) % 86400) // 3600,
-                "minutes": (abs(seconds) % 3600) // 60,
-                "remaining_seconds": abs(seconds) % 60, "started": seconds < 0,
+        remaining = max(0, seconds)
+        return {"target": target, "seconds": seconds, "days": remaining // 86400,
+                "hours": (remaining % 86400) // 3600,
+                "minutes": (remaining % 3600) // 60,
+                "remaining_seconds": remaining % 60, "started": seconds < 0,
                 "is_today": exam_day == current.date(), "has_time": True}
-    days = (exam_day - current.date()).days
-    return {"target": exam_day, "seconds": None, "days": days,
-            "hours": None, "minutes": None, "remaining_seconds": None,
-            "started": days < 0, "is_today": days == 0, "has_time": False}
+    target = datetime.combine(exam_day, time.min)
+    seconds = int((target - current).total_seconds())
+    remaining = max(0, seconds)
+    return {"target": target, "seconds": seconds, "days": remaining // 86400,
+            "hours": (remaining % 86400) // 3600,
+            "minutes": (remaining % 3600) // 60,
+            "remaining_seconds": remaining % 60,
+            "started": exam_day < current.date(), "is_today": exam_day == current.date(),
+            "has_time": False}
+
+
+def parse_exam_time_12h(value: str) -> str:
+    """Parse a user-facing 12-hour exam time into the local HH:MM storage form."""
+    return datetime.strptime(str(value).strip(), "%I:%M %p").strftime("%H:%M")
+
+
+def format_exam_time_12h(value: str) -> str:
+    """Display a stored local time in 12-hour form with an AM/PM suffix."""
+    parsed = time.fromisoformat(str(value))
+    return parsed.strftime("%I:%M %p").lstrip("0")
 
 
 def review_interval(outcome: str, current_interval: int = 0) -> int:
