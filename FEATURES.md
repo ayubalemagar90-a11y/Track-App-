@@ -52,3 +52,49 @@ This is the 50-feature scope approved for the current local draft. The English/N
 48. Offline BS Patro data bundled into the Windows build.
 49. Searchable, tagged notes with Markdown shortcuts, archive, duplicate, and Markdown/text export.
 50. Automatic daily backups, backup-folder choice, manual export/restore, and restore preview.
+
+## Roadmap additions
+
+These additions build on the 50 existing features above. Exercise and taekwondo are not included in the suggested timetable; existing saved plans are kept during migrations.
+
+51. Study workspace for subject names, chapter checklists, and completion status.
+52. Exam-date and marks tracker with score validation.
+53. Chapter completion and marks summaries by subject.
+54. Study-time summaries for today, the last 7 days, and the current month.
+55. Focus sessions can be tagged with an optional subject and kept in local history.
+56. Focus timer quick presets for 15, 25, 45, and 60 minutes.
+57. Color-coded saved calendar events.
+58. Duplicate a saved calendar event to another date.
+59. Export personal calendar events as CSV.
+60. Note templates for study notes, a daily journal, and weekly reflection.
+61. Collapsible navigation sidebar.
+62. Search across settings labels and jump to the matching control.
+63. Search tasks, notes, events, chapters, and exams from quick actions.
+64. Ctrl+1 through Ctrl+9 page shortcuts.
+65. Automatic theme follows the Windows light/dark app preference where available.
+66. Built-in help page with local data and keyboard shortcut guidance.
+67. Export a diagnostic report containing app/build state and record counts, without note text or task titles.
+68. Atomic local JSON writes using a same-folder temporary file and replace.
+69. Invalid saved fields are isolated in a recovery area instead of being loaded into controls.
+70. Corrupted data files are kept as timestamped copies; DailyFit tries the latest valid local backup.
+71. A safety copy is required before a schema migration or user-requested backup restore.
+72. New suggested schedules do not include exercise activities; existing user schedules are not rewritten.
+73. Update installs always require confirmation, including checks started in the background.
+74. Update downloads show progress and can be cancelled.
+75. Updater validates semantic version tags and restricts downloads to approved GitHub HTTPS asset hosts.
+76. Updater retains the previous EXE until the new version has stayed open, then rolls back on startup failure.
+77. New CI workflow runs syntax checks and offline unit tests on pull requests and pushes.
+78. CI builds the one-file Windows EXE and compiles the NSIS setup installer.
+79. CI smoke-tests the EXE and installer in a temporary Windows runner folder.
+80. Release workflow validates version tags and required assets before producing a release build.
+81. README build instructions point to the actual repository root for NSIS.
+
+82. Ctrl+1 through Ctrl+9 can be assigned to pages or disabled in Settings.
+83. Settings reports the count, file, time, and folder of the newest local backup.
+84. An optional always-on-top compact study window shows today's minutes and chapter progress.
+85. Timetable activities can be linked to a subject and listed in the Study workspace.
+86. Subject chapter completion is charted with a lightweight built-in canvas.
+87. A failed backup restore leaves the current in-memory data loaded.
+88. A roadmap crosswalk documents all 100 requested ideas, including existing features and scope limits.
+
+See [ROADMAP-100.md](ROADMAP-100.md) for the status of each original roadmap item. Existing items such as calendar navigation, recurring tasks, event search, note tags, pinning, backups, themes, dashboard cards, and keyboard navigation remain implemented by their existing controls.
