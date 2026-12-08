@@ -8,7 +8,9 @@ import hashlib
 import csv
 import copy
 import ctypes
+import importlib.util
 import json
+import traceback
 import os
 import re
 import shutil
@@ -22,8 +24,11 @@ import webbrowser
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlparse
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog, colorchooser
+from dailyfit_storage import atomic_save_json, load_json_with_recovery, merge_and_validate
+from dailyfit_study import chapter_progress, parse_mark, study_totals, subject_totals
 
 try:
     from nepdate import NepaliDate
@@ -164,15 +169,18 @@ DEFAULTS = {
     "app_language": "en",
     "calendar_date_mode": "Both",
     "start_page": "Dashboard",
-    "dashboard_widgets": {"counters": True, "timetable": True, "periods": True, "nepali": True},
-    "dashboard_order": ["counters", "timetable", "periods", "nepali"],
+    "dashboard_widgets": {"counters": True, "timetable": True, "periods": True, "nepali": True, "exams": True},
+    "dashboard_order": ["counters", "timetable", "periods", "exams", "nepali"],
+    "sidebar_collapsed": False,
+    "page_shortcuts": {str(i): page for i, page in enumerate(
+        ("Dashboard", "Timetable", "Tasks", "Study", "Habits", "History", "Trainer", "Calendar", "Notes"), 1)},
+    "compact_widget_geometry": "",
     "weekday_schedule": [
         "05:45 | Wake up and get ready",
         "06:00 | Morning study",
         "07:00 | Breakfast and prepare for school",
         "09:00 | School",
         "16:30 | Return home, snack and rest",
-        "17:00 | Gentle movement / exercise (optional)",
         "17:30 | Homework and study",
         "19:00 | Dinner",
         "19:30 | Revision / reading",
@@ -188,7 +196,6 @@ DEFAULTS = {
         "12:30 | Lunch and rest",
         "14:00 | Study session",
         "15:00 | Hobby / relaxing break",
-        "16:00 | Gentle movement / exercise (optional)",
         "17:00 | Review and personal tasks",
         "19:00 | Dinner",
         "20:00 | Relax and prepare for tomorrow",
@@ -201,7 +208,6 @@ DEFAULTS = {
         "11:00 | Hobby or family time",
         "12:30 | Lunch",
         "14:00 | Relax / reading",
-        "16:00 | Outdoor time or gentle movement (optional)",
         "17:00 | Personal projects",
         "19:00 | Dinner",
         "20:00 | Prepare for the week",
@@ -213,14 +219,13 @@ DEFAULTS = {
         "10:00 | Family / free time",
         "12:30 | Lunch",
         "14:00 | Hobby time",
-        "16:00 | Optional walk or gentle movement",
         "18:00 | Free time",
         "19:00 | Dinner",
         "20:00 | Relax",
         "21:30 | Sleep",
     ],
     "notes": "",
-    "activities": ["Push-ups", "Sit-ups", "Squats", "Water (mL)"],
+    "activities": ["Water (mL)"],
     "counter_meta": {"Water (mL)": {"unit": "mL", "icon": "💧"}},
     "counter_goals": {},
     "counter_history": [],
@@ -246,6 +251,9 @@ DEFAULTS = {
     "week_starts_monday": False,
     "time_format": "24h",
     "tasks": [],
+    "study_subjects": [],
+    "study_chapters": [],
+    "exam_results": [],
     "task_templates": [
         {"title": "Study one topic", "subject": "Study", "priority": "Normal"},
         {"title": "Review class notes", "subject": "Study", "priority": "Normal"},
@@ -276,82 +284,30 @@ DEFAULTS = {
     "backup_dir": "",
     "window_geometry": "",
     "setup_complete": False,
+    "data_schema_version": 2,
 }
 
+DATA_LOAD_NOTICE = ""
+
 def load_data():
-    if DATA_FILE.exists():
-        try:
-            data = json.loads(DATA_FILE.read_text(encoding="utf-8"))
-            merged = copy.deepcopy(DEFAULTS)
-            merged.update(data if isinstance(data, dict) else {})
-            quiet_hours = merged.get("quiet_hours")
-            if not isinstance(quiet_hours, dict):
-                quiet_hours = {}
-            merged["quiet_hours"] = {**DEFAULTS["quiet_hours"], **quiet_hours}
-            widgets = merged.get("dashboard_widgets")
-            if not isinstance(widgets, dict):
-                widgets = {}
-            merged["dashboard_widgets"] = {**DEFAULTS["dashboard_widgets"], **widgets}
-            for key in ("counter_meta", "counter_goals", "schedule_alerts", "schedule_item_meta", "weekday_schedule_overrides"):
-                if not isinstance(merged.get(key), dict):
-                    merged[key] = {}
-            if not isinstance(merged.get("dashboard_order"), list):
-                merged["dashboard_order"] = list(DEFAULTS["dashboard_order"])
-            if not isinstance(merged.get("counter_history"), list):
-                merged["counter_history"] = []
-            for list_key in ("tasks", "habits", "calendar_events", "notes_entries", "daily_goals", "weekly_goals"):
-                if not isinstance(merged.get(list_key), list):
-                    merged[list_key] = []
-            if merged.get("notes") and not merged.get("notes_entries"):
-                merged["notes_entries"] = [{
-                    "id": str(int(time.time())), "title": "My notes", "category": "General",
-                    "tags": "", "body": merged["notes"], "pinned": True,
-                    "created": date.today().isoformat(),
-                }]
-            # Replace the short timetable entered in the earlier app with the original
-            # DailyFit plan; leave any other custom schedules untouched.
-            previous_short_plan = [
-                "09:00 | School",
-                "16:30 | Rest and snack",
-                "17:00 | Study",
-                "19:00 | Dinner",
-                "20:00 | Revision",
-                "21:30 | Sleep",
-            ]
-            saved_schedule = merged.get("weekday_schedule")
-            if isinstance(saved_schedule, list) and [
-                str(line).strip() for line in saved_schedule if str(line).strip()
-            ] == previous_short_plan:
-                merged["weekday_schedule"] = DEFAULTS["weekday_schedule"].copy()
-            if not merged.get("github_repo"):
-                merged["github_repo"] = DEFAULTS["github_repo"]
-            return merged
-        except (OSError, ValueError):
-            pass
-    # Migrate data from the earlier DailyFitPlanner prototype when available.
     old_file = Path.home() / "DailyFitPlanner" / "planner.json"
-    merged = copy.deepcopy(DEFAULTS)
-    if old_file.exists():
-        try:
-            old = json.loads(old_file.read_text(encoding="utf-8"))
-            if old.get("weekday"):
-                merged["weekday_schedule"] = [x for x in old["weekday"].splitlines() if x.strip()]
-            if old.get("weekend"):
-                merged["weekend_schedule"] = [x for x in old["weekend"].splitlines() if x.strip()]
-            merged["notes"] = old.get("notes", "")
-            merged["counts"] = old.get("counts", {})
-            merged["school_closures"] = old.get("holidays", [])
-        except (OSError, ValueError, AttributeError):
-            pass
+    merged, notice = load_json_with_recovery(DATA_FILE, BACKUP_DIR, DEFAULTS, old_file)
+    global DATA_LOAD_NOTICE
+    DATA_LOAD_NOTICE = notice
+    if merged.get("notes") and not merged.get("notes_entries"):
+        merged["notes_entries"] = [{
+            "id": str(int(time.time())), "title": "My notes", "category": "General",
+            "tags": "", "body": merged["notes"], "pinned": True,
+            "created": date.today().isoformat(),
+        }]
+    if not merged.get("github_repo"):
+        merged["github_repo"] = DEFAULTS["github_repo"]
     return merged
 
 DATA = load_data()
 
 def save_data():
-    APP_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = DATA_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(DATA, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(DATA_FILE)
+    atomic_save_json(DATA_FILE, DATA)
 
 def parse_schedule(lines, include_duration=False):
     parsed = []
@@ -397,8 +353,10 @@ def date_is_weekend(day: date):
     return day.weekday() >= 5  # Saturday and Sunday
 
 def version_tuple(value):
-    nums = re.findall(r"\d+", str(value))
-    return tuple(int(x) for x in nums[:4]) or (0,)
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?", str(value).strip())
+    if not match:
+        raise ValueError("Version must use a three-part format such as 1.2.3.")
+    return tuple(int(x) for x in match.groups())
 
 def resource_path(name):
     """Return a bundled asset path in source runs and PyInstaller builds."""
@@ -419,6 +377,7 @@ class DailyFit(tk.Tk):
         self.minsize(900, 620)
         self.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
         self.current_page = "Dashboard"
+        self.sidebar_collapsed = bool(DATA.get("sidebar_collapsed", False))
         self.notes_dirty = False
         self.schedule_dirty = False
         self.tray_icon = None
@@ -448,12 +407,16 @@ class DailyFit(tk.Tk):
             pass
         self._build_shell()
         start_page = DATA.get("start_page", "Dashboard")
-        self.show_page(start_page if start_page in {"Dashboard", "Timetable", "Tasks", "Habits", "History", "Trainer", "Calendar", "Notes", "Settings"} else "Dashboard")
+        self.show_page(start_page if start_page in {"Dashboard", "Timetable", "Tasks", "Study", "Habits", "History", "Trainer", "Calendar", "Notes", "Settings"} else "Dashboard")
+        if DATA_LOAD_NOTICE:
+            self.after(900, lambda: messagebox.showwarning("DailyFit data update", DATA_LOAD_NOTICE, parent=self))
         self.after(100, self.start_tray_icon)
         self.after(5000, self.reminder_tick)
         self.after(12000, lambda: self.check_for_updates(silent=True, automatic=True))
         if DATA.get("pending_release_notes"):
             self.after(1500, self.show_pending_release_notes)
+        if (APP_DIR / "update_failure.txt").exists():
+            self.after(1800, self.show_update_failure)
         self.after(2500, self.refresh_calendar_background)
         self.after(8000, self.automatic_backup)
         self.after(3600000, self.periodic_update_check)
@@ -461,6 +424,8 @@ class DailyFit(tk.Tk):
         self.bind_all("<Alt-Right>", lambda _e: self.calendar_keyboard_move(1), add="+")
         self.bind_all("<Alt-Home>", lambda _e: self.calendar_today() if self.current_page == "Calendar" else None, add="+")
         self.bind_all("<Control-k>", lambda _e: self.open_quick_actions(), add="+")
+        for shortcut_index in range(1, 10):
+            self.bind_all(f"<Control-Key-{shortcut_index}>", self.handle_page_shortcut, add="+")
         if "--background" in sys.argv:
             self.after(700, self.hide_to_tray)
 
@@ -472,7 +437,17 @@ class DailyFit(tk.Tk):
     def resolve_theme(self):
         choice = DATA.get("theme", "Purple")
         if choice == "Auto":
-            choice = "Light" if 7 <= datetime.now().hour < 19 else "Purple"
+            choice = None
+            if sys.platform == "win32":
+                try:
+                    import winreg
+                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as key:
+                        choice = "Light" if winreg.QueryValueEx(key, "AppsUseLightTheme")[0] else "Purple"
+                except (ImportError, OSError, FileNotFoundError):
+                    choice = None
+            if choice is None:
+                choice = "Light" if 7 <= datetime.now().hour < 19 else "Purple"
         theme = dict(THEMES.get(choice, THEMES["Purple"]))
         custom_accent = DATA.get("accent_color", "")
         if isinstance(custom_accent, str) and re.fullmatch(r"#[0-9A-Fa-f]{6}", custom_accent):
@@ -496,22 +471,68 @@ class DailyFit(tk.Tk):
 
     def open_quick_actions(self):
         actions = {name.casefold(): name for name in
-                   ("Dashboard", "Timetable", "History", "Tasks", "Habits", "Calendar", "Notes", "Settings")}
+                   ("Dashboard", "Timetable", "History", "Tasks", "Study", "Habits", "Calendar", "Notes", "Settings",
+                    "Search all records", "New task", "New note", "Add study subject")}
         choice = simpledialog.askstring(
-            "DailyFit quick actions", "Type a page name: " + ", ".join(actions.values()), parent=self
+            "DailyFit quick actions", "Type a page or action: " + ", ".join(actions.values()), parent=self
         )
         if choice:
-            page = actions.get(choice.strip().casefold())
-            if page:
-                self.show_page(page)
+            action = actions.get(choice.strip().casefold())
+            if action in {"Dashboard", "Timetable", "History", "Tasks", "Study", "Habits", "Calendar", "Notes", "Settings"}:
+                self.show_page(action)
+            elif action == "Search all records":
+                self.search_all_records()
+            elif action == "New task":
+                self.show_page("Tasks")
+                self.after(100, self.add_task)
+            elif action == "New note":
+                self.show_page("Notes")
+                self.after(100, self.new_note)
+            elif action == "Add study subject":
+                self.show_page("Study")
+                self.after(100, lambda: self.study_subject_name_var.focus_set())
             else:
-                messagebox.showinfo("Quick actions", "Type a page name shown in the prompt.", parent=self)
+                messagebox.showinfo("Quick actions", "Type a page or action shown in the prompt.", parent=self)
+
+    def search_all_records(self):
+        query = simpledialog.askstring("Search DailyFit", "Search tasks, notes, events, chapters and exams:", parent=self)
+        if not query or not query.strip():
+            return
+        needle = query.strip().casefold()
+        records = []
+        for item in DATA.get("tasks", []):
+            if isinstance(item, dict) and needle in " ".join(str(item.get(key, "")) for key in ("title", "subject", "tags", "notes")).casefold():
+                records.append(f"Task · {item.get('title', 'Untitled')}")
+        for item in DATA.get("notes_entries", []):
+            if isinstance(item, dict) and needle in " ".join(str(item.get(key, "")) for key in ("title", "category", "tags", "body")).casefold():
+                records.append(f"Note · {item.get('title', 'Untitled note')}")
+        for item in DATA.get("calendar_events", []):
+            if isinstance(item, dict) and needle in " ".join(str(item.get(key, "")) for key in ("title", "description", "date", "tags")).casefold():
+                records.append(f"Calendar · {item.get('title', 'Event')} ({item.get('date', '')})")
+        for item in DATA.get("study_chapters", []):
+            if isinstance(item, dict) and needle in f"{item.get('subject', '')} {item.get('title', '')}".casefold():
+                records.append(f"Chapter · {item.get('subject', '')}: {item.get('title', '')}")
+        for item in DATA.get("exam_results", []):
+            if isinstance(item, dict) and needle in f"{item.get('subject', '')} {item.get('title', '')}".casefold():
+                records.append(f"Exam · {item.get('subject', '')}: {item.get('title', '')}")
+        body = "\n".join(records[:30]) if records else "No matching local records were found."
+        if len(records) > 30:
+            body += f"\n…and {len(records) - 30} more results."
+        messagebox.showinfo("Search results", body, parent=self)
 
     def _build_shell(self):
         self.configure(bg=self.theme["bg"])
-        self.sidebar = tk.Frame(self, bg=self.theme["panel"], width=205)
+        self.sidebar = tk.Frame(self, bg=self.theme["panel"], width=72 if self.sidebar_collapsed else 205)
         self.sidebar.pack(side="left", fill="y")
         self.sidebar.pack_propagate(False)
+        toggle = tk.Button(self.sidebar, text="☰", command=self.toggle_sidebar, takefocus=True,
+                           bg=self.theme["panel2"], fg=self.theme["fg"], relief="flat", bd=0,
+                           padx=8, pady=5, font=("Segoe UI", 11))
+        toggle.pack(anchor="e", padx=8, pady=(10, 0))
+        self.sidebar_brand = tk.Frame(self.sidebar, bg=self.theme["panel"])
+        brand = self.sidebar_brand
+        brand.pack(fill="x", padx=12 if self.sidebar_collapsed else 16,
+                   pady=(12, 14) if self.sidebar_collapsed else (22, 18))
         brand = tk.Frame(self.sidebar, bg=self.theme["panel"])
         brand.pack(fill="x", padx=16, pady=(22, 18))
         try:
@@ -520,31 +541,37 @@ class DailyFit(tk.Tk):
             tk.Label(brand, image=self.brand_logo, bg=self.theme["panel"]).pack(side="left", padx=(0, 9))
         except (tk.TclError, OSError):
             pass
-        brand_text = tk.Frame(brand, bg=self.theme["panel"])
-        brand_text.pack(side="left", fill="x", expand=True)
-        tk.Label(brand_text, text="DAILYFIT", bg=self.theme["panel"],
+        self.sidebar_brand_text = tk.Frame(brand, bg=self.theme["panel"])
+        if not self.sidebar_collapsed:
+            self.sidebar_brand_text.pack(side="left", fill="x", expand=True)
+        tk.Label(self.sidebar_brand_text, text="DAILYFIT", bg=self.theme["panel"],
                  fg=self.theme["fg"], font=("Segoe UI", 18, "bold")).pack(anchor="w")
-        tk.Label(brand_text, text=self.translate("Personal routine & wellness"), bg=self.theme["panel"],
+        tk.Label(self.sidebar_brand_text, text=self.translate("Personal routine & wellness"), bg=self.theme["panel"],
                  fg=self.theme["muted"], font=("Segoe UI", 8)).pack(anchor="w", pady=(2, 0))
         self.nav_buttons = {}
+        self.nav_symbols = {}
         for name, symbol in [
-            ("Dashboard", "⌂"), ("Timetable", "▦"), ("Tasks", "✓"),
+            ("Dashboard", "⌂"), ("Timetable", "▦"), ("Tasks", "✓"), ("Study", "📘"),
             ("Habits", "★"), ("History", "◷"), ("Trainer", "◉"), ("Calendar", "▣"),
             ("Notes", "✎"), ("Settings", "⚙")
         ]:
-            b = tk.Button(self.sidebar, text=f"  {symbol}   {name}", anchor="w",
+            b = tk.Button(self.sidebar, text=(symbol if self.sidebar_collapsed else f"  {symbol}   {name}"),
+                          anchor="center" if self.sidebar_collapsed else "w", takefocus=True,
                           command=lambda n=name: self.show_page(n),
                           bg=self.theme["panel"], fg=self.theme["fg"],
                           activebackground=self.theme["panel2"],
                           activeforeground=self.theme["fg"], relief="flat",
-                          bd=0, padx=14, pady=10, font=("Segoe UI", 11))
-            b.configure(text=f"  {symbol}   {self.translate(name)}")
-            b.pack(fill="x", padx=10, pady=2)
+                           bd=0, padx=8 if self.sidebar_collapsed else 14, pady=10,
+                           font=("Segoe UI", 11))
+            if not self.sidebar_collapsed:
+                b.configure(text=f"  {symbol}   {self.translate(name)}")
+            b.pack(fill="x", padx=6 if self.sidebar_collapsed else 10, pady=2)
             self.nav_buttons[name] = b
+            self.nav_symbols[name] = symbol
             self.add_tooltip(b, self.translate(f"Open the {name} page"))
-        tk.Frame(self.sidebar, bg=self.theme["border"], height=1).pack(fill="x", padx=15, pady=16)
+        tk.Frame(self.sidebar, bg=self.theme["border"], height=1).pack(fill="x", padx=10, pady=16)
         tk.Label(self.sidebar, text=f"Version {APP_VERSION}", bg=self.theme["panel"],
-                 fg=self.theme["muted"], font=("Segoe UI", 9)).pack(side="bottom", anchor="w", padx=20, pady=16)
+                 fg=self.theme["muted"], font=("Segoe UI", 9)).pack(side="bottom", anchor="center" if self.sidebar_collapsed else "w", padx=8 if self.sidebar_collapsed else 20, pady=16)
 
         self.main = tk.Frame(self, bg=self.theme["bg"])
         self.main.pack(side="right", fill="both", expand=True)
@@ -597,6 +624,62 @@ class DailyFit(tk.Tk):
             pass
         self._build_shell()
         self.show_page(self.current_page)
+
+    def toggle_sidebar(self):
+        self.sidebar_collapsed = not self.sidebar_collapsed
+        DATA["sidebar_collapsed"] = self.sidebar_collapsed
+        save_data()
+        self.rebuild_theme()
+
+    def handle_page_shortcut(self, event):
+        key = str(event.keysym)
+        page = DATA.get("page_shortcuts", {}).get(key)
+        if page in {"Dashboard", "Timetable", "Tasks", "Study", "Habits", "History", "Trainer", "Calendar", "Notes", "Settings"}:
+            self.show_page(page)
+            return "break"
+
+    def open_compact_widget(self):
+        """Open a small, optional always-on-top window with today's study totals."""
+        if getattr(self, "compact_widget", None) is not None:
+            try:
+                if self.compact_widget.winfo_exists():
+                    self.compact_widget.deiconify()
+                    self.compact_widget.lift()
+                    return
+            except tk.TclError:
+                pass
+        window = tk.Toplevel(self)
+        self.compact_widget = window
+        window.title("DailyFit study widget")
+        window.geometry(DATA.get("compact_widget_geometry") or "300x190")
+        window.resizable(False, False)
+        window.attributes("-topmost", True)
+        window.configure(bg=self.theme["panel"])
+        self.label(window, "TODAY'S STUDY", 9, self.theme["muted"], True, bg=self.theme["panel"]).pack(anchor="w", padx=14, pady=(12, 2))
+        totals = study_totals(DATA.get("focus_sessions", {}))
+        self.label(window, f"{totals['today']} minutes", 22, self.theme["fg"], True, bg=self.theme["panel"]).pack(anchor="w", padx=14)
+        done, total = chapter_progress(DATA.get("study_chapters", []))
+        self.label(window, f"Chapters: {done}/{total} complete", 10, self.theme["muted"], bg=self.theme["panel"]).pack(anchor="w", padx=14, pady=(0, 8))
+        row = tk.Frame(window, bg=self.theme["panel"])
+        row.pack(fill="x", padx=10, pady=4)
+        self.button(row, "Open Study", lambda: (window.destroy(), self.show_page("Study"))).pack(side="left")
+        self.button(row, "Close", window.destroy).pack(side="right")
+        window.protocol("WM_DELETE_WINDOW", lambda: self.close_compact_widget(window))
+        window.bind("<Destroy>", lambda event: setattr(self, "compact_widget", None)
+                    if event.widget is window else None, add="+")
+        window.bind("<Configure>", lambda event: self.save_widget_geometry(event, window), add="+")
+
+    def save_widget_geometry(self, event, window):
+        if event.widget is window and window.winfo_exists():
+            DATA["compact_widget_geometry"] = window.geometry()
+
+    def close_compact_widget(self, window):
+        try:
+            DATA["compact_widget_geometry"] = window.geometry()
+            save_data()
+        except (tk.TclError, OSError):
+            pass
+        window.destroy()
 
     def card(self, parent, padx=16, pady=13):
         density = DATA.get("ui_density", "Comfortable")
@@ -816,6 +899,31 @@ class DailyFit(tk.Tk):
         else:
             self.dashboard_current_period = None
             self.dashboard_current_progress = None
+
+        if dashboard_widgets.get("exams", True):
+            exam_frame, exam_inner = self.card(self.dashboard_cards_host)
+            self.dashboard_card_frames["exams"] = exam_frame
+            self.label(exam_inner, "UPCOMING EXAMS", 9, self.theme["muted"], True).pack(anchor="w")
+            upcoming_exams = []
+            for task in DATA.get("tasks", []):
+                if not isinstance(task, dict) or task.get("archived") or task.get("status") == "Done":
+                    continue
+                due = task.get("due", "")
+                if str(task.get("subject", "")).casefold() not in {"exam", "test"} or not due:
+                    continue
+                try:
+                    remaining = (date.fromisoformat(due) - date.today()).days
+                except (ValueError, TypeError):
+                    continue
+                if remaining >= 0:
+                    upcoming_exams.append((remaining, task.get("title", "Exam"), due))
+            for remaining, title, due in sorted(upcoming_exams)[:5]:
+                label = "Today" if remaining == 0 else f"in {remaining} days"
+                self.label(exam_inner, f"{due}  ·  {title}  ·  {label}", 10, self.theme["fg"]).pack(anchor="w", pady=2)
+            if not upcoming_exams:
+                self.label(exam_inner, "No upcoming exam tasks. Add a task with subject Exam and a due date.",
+                           9, self.theme["muted"]).pack(anchor="w", pady=3)
+            self.button(exam_inner, "Open exam tasks", lambda: self.show_page("Tasks")).pack(anchor="e", pady=(5, 0))
 
         if dashboard_widgets.get("nepali", True):
             patro_frame, inner = self.card(self.dashboard_cards_host)
@@ -1179,12 +1287,17 @@ class DailyFit(tk.Tk):
                                       initialvalue=meta.get("tags", ""), parent=self)
         if tags is None:
             return
+        subject = simpledialog.askstring("Study subject", f"Optional study subject for {activity} (leave blank for none):",
+                                         initialvalue=meta.get("subject", ""), parent=self)
+        if subject is None:
+            return
         color = colorchooser.askcolor(color=meta.get("color") or self.theme["accent"],
                                       title=f"Color for {activity}", parent=self)[1]
         if color is None:
             color = meta.get("color", self.theme["accent"])
         wants_alert = messagebox.askyesno("Activity reminder", f"Send the configured ready alert for {activity}?", parent=self)
-        DATA["schedule_item_meta"][activity] = {"tags": tags.strip()[:100], "color": color}
+        DATA["schedule_item_meta"][activity] = {**meta, "tags": tags.strip()[:100], "color": color,
+                                                "subject": subject.strip()[:40]}
         DATA.setdefault("schedule_alerts", {})[activity] = bool(wants_alert)
         save_data()
         messagebox.showinfo("Saved", f"Color, tags, and reminder preference saved for {activity}.", parent=self)
@@ -1615,6 +1728,272 @@ class DailyFit(tk.Tk):
         self.refresh_daily_goals()
         self.refresh_weekly_goals()
 
+    def page_study(self):
+        self.label(self.page_host, "Track subjects, chapters, exam dates and marks on this computer.",
+                   10, self.theme["muted"]).pack(anchor="w", pady=(0, 8))
+
+        _, subject_card = self.card(self.page_host)
+        self.label(subject_card, "SUBJECTS", 9, self.theme["muted"], True).pack(anchor="w")
+        subject_row = tk.Frame(subject_card, bg=self.theme["panel"])
+        subject_row.pack(fill="x", pady=5)
+        self.study_subject_name_var = tk.StringVar()
+        tk.Entry(subject_row, textvariable=self.study_subject_name_var, width=32,
+                 bg=self.theme["panel2"], fg=self.theme["fg"], insertbackground=self.theme["fg"],
+                 relief="flat").pack(side="left", ipady=5)
+        self.button(subject_row, "+ Add subject", self.add_study_subject, primary=True).pack(side="left", padx=5)
+        self.study_subject_list = self.label(subject_card, "", 9, self.theme["muted"])
+        self.study_subject_list.pack(anchor="w", pady=(2, 0))
+
+        _, study_schedule_card = self.card(self.page_host)
+        self.label(study_schedule_card, "SUBJECT STUDY TIMETABLE", 9, self.theme["muted"], True).pack(anchor="w")
+        self.label(study_schedule_card, "Tag a timetable activity with a subject using Timetable → Color / tags / alert…",
+                   9, self.theme["muted"], wraplength=700).pack(anchor="w", pady=(2, 5))
+        self.study_schedule_list = self.label(study_schedule_card, "", 10, self.theme["fg"], wraplength=700)
+        self.study_schedule_list.pack(anchor="w")
+
+        _, chapter_card = self.card(self.page_host)
+        self.label(chapter_card, "CHAPTER CHECKLIST", 9, self.theme["muted"], True).pack(anchor="w")
+        chapter_form = tk.Frame(chapter_card, bg=self.theme["panel"])
+        chapter_form.pack(fill="x", pady=5)
+        self.chapter_subject_var = tk.StringVar()
+        self.chapter_subject_box = ttk.Combobox(chapter_form, textvariable=self.chapter_subject_var,
+                                                state="readonly", width=18)
+        self.chapter_subject_box.pack(side="left", padx=(0, 5))
+        self.chapter_title_var = tk.StringVar()
+        tk.Entry(chapter_form, textvariable=self.chapter_title_var, width=36,
+                 bg=self.theme["panel2"], fg=self.theme["fg"], insertbackground=self.theme["fg"],
+                 relief="flat").pack(side="left", ipady=5)
+        self.button(chapter_form, "+ Add chapter", self.add_study_chapter).pack(side="left", padx=5)
+        self.study_chapter_tree = ttk.Treeview(chapter_card, columns=("subject", "chapter", "status"),
+                                               show="headings", height=6, selectmode="browse")
+        for column, title, width in (("subject", "Subject", 150), ("chapter", "Chapter / topic", 360),
+                                     ("status", "Progress", 100)):
+            self.study_chapter_tree.heading(column, text=title)
+            self.study_chapter_tree.column(column, width=width, anchor="w")
+        self.study_chapter_tree.pack(fill="x", pady=5)
+        chapter_actions = tk.Frame(chapter_card, bg=self.theme["panel"])
+        chapter_actions.pack(fill="x")
+        self.button(chapter_actions, "Mark done / reopen", self.toggle_study_chapter).pack(side="left")
+        self.button(chapter_actions, "Remove selected", self.delete_study_chapter).pack(side="left", padx=5)
+        self.chapter_progress_label = self.label(chapter_card, "", 9, self.theme["muted"])
+        self.chapter_progress_label.pack(anchor="w", pady=(4, 0))
+
+        _, exam_card = self.card(self.page_host)
+        self.label(exam_card, "EXAMS AND MARKS", 9, self.theme["muted"], True).pack(anchor="w")
+        exam_form = tk.Frame(exam_card, bg=self.theme["panel"])
+        exam_form.pack(fill="x", pady=5)
+        self.exam_title_var = tk.StringVar()
+        self.exam_subject_var = tk.StringVar()
+        self.exam_date_var = tk.StringVar(value=date.today().isoformat())
+        self.exam_score_var = tk.StringVar()
+        self.exam_max_var = tk.StringVar(value="100")
+        for var, width, hint in ((self.exam_title_var, 18, "Exam"), (self.exam_subject_var, 14, "Subject"),
+                                 (self.exam_date_var, 12, "YYYY-MM-DD"), (self.exam_score_var, 7, "Mark"),
+                                 (self.exam_max_var, 7, "Out of")):
+            entry = tk.Entry(exam_form, textvariable=var, width=width, bg=self.theme["panel2"],
+                             fg=self.theme["fg"], insertbackground=self.theme["fg"], relief="flat")
+            entry.pack(side="left", padx=(0, 5), ipady=5)
+            self.add_tooltip(entry, hint)
+        self.button(exam_form, "+ Save mark", self.add_exam_result, primary=True).pack(side="left")
+        self.exam_tree = ttk.Treeview(exam_card, columns=("date", "exam", "subject", "mark"),
+                                      show="headings", height=5, selectmode="browse")
+        for column, title, width in (("date", "Date", 110), ("exam", "Exam", 210),
+                                     ("subject", "Subject", 150), ("mark", "Mark", 110)):
+            self.exam_tree.heading(column, text=title)
+            self.exam_tree.column(column, width=width, anchor="w")
+        self.exam_tree.pack(fill="x", pady=5)
+        self.button(exam_card, "Remove selected mark", self.delete_exam_result).pack(anchor="w")
+
+        _, report_card = self.card(self.page_host)
+        self.label(report_card, "STUDY SUMMARY", 9, self.theme["muted"], True).pack(anchor="w")
+        self.study_report_label = self.label(report_card, "", 10, self.theme["fg"])
+        self.study_report_label.pack(anchor="w", pady=(5, 0))
+        self.study_subject_report = self.label(report_card, "", 9, self.theme["muted"], wraplength=700)
+        self.study_subject_report.pack(anchor="w", pady=(4, 0))
+        self.study_progress_chart = tk.Canvas(report_card, height=24, bg=self.theme["panel"],
+                                             highlightthickness=0, takefocus=True)
+        self.study_progress_chart.pack(fill="x", pady=(8, 0))
+        self.study_progress_chart.bind("<Configure>", lambda _event: self.refresh_study_page(), add="+")
+        self.refresh_study_page()
+
+    def add_study_subject(self):
+        name = self.study_subject_name_var.get().strip()[:40]
+        if not name:
+            messagebox.showerror("Subject", "Enter a subject name first.", parent=self)
+            return
+        subjects = DATA.setdefault("study_subjects", [])
+        if any(str(item).casefold() == name.casefold() for item in subjects):
+            messagebox.showinfo("Subject", "That subject is already on your list.", parent=self)
+            return
+        subjects.append(name)
+        self.study_subject_name_var.set("")
+        save_data()
+        self.refresh_study_page()
+
+    def add_study_chapter(self):
+        subject = self.chapter_subject_var.get().strip()
+        title = self.chapter_title_var.get().strip()[:120]
+        if not subject:
+            messagebox.showerror("Chapter", "Add and select a subject first.", parent=self)
+            return
+        if not title:
+            messagebox.showerror("Chapter", "Enter a chapter or topic name.", parent=self)
+            return
+        DATA.setdefault("study_chapters", []).append({
+            "id": str(time.time_ns()), "subject": subject, "title": title, "done": False,
+        })
+        self.chapter_title_var.set("")
+        save_data()
+        self.refresh_study_page()
+
+    def selected_study_chapter(self):
+        selected = self.study_chapter_tree.selection() if hasattr(self, "study_chapter_tree") else ()
+        if not selected:
+            return None
+        row = self.study_chapter_tree.item(selected[0], "values")
+        return next((item for item in DATA.get("study_chapters", [])
+                     if item.get("id") == selected[0] or (item.get("subject"), item.get("title")) == tuple(row[:2])), None)
+
+    def toggle_study_chapter(self):
+        chapter = self.selected_study_chapter()
+        if not chapter:
+            messagebox.showinfo("Chapter checklist", "Select a chapter first.", parent=self)
+            return
+        chapter["done"] = not bool(chapter.get("done"))
+        save_data()
+        self.refresh_study_page()
+
+    def delete_study_chapter(self):
+        chapter = self.selected_study_chapter()
+        if not chapter:
+            messagebox.showinfo("Chapter checklist", "Select a chapter first.", parent=self)
+            return
+        DATA["study_chapters"].remove(chapter)
+        save_data()
+        self.refresh_study_page()
+
+    def add_exam_result(self):
+        title = self.exam_title_var.get().strip()[:80]
+        subject = self.exam_subject_var.get().strip()[:40]
+        exam_day = self.exam_date_var.get().strip()
+        if not title or not subject:
+            messagebox.showerror("Exam marks", "Enter the exam name and subject.", parent=self)
+            return
+        try:
+            date.fromisoformat(exam_day)
+            score, maximum = parse_mark(self.exam_score_var.get(), self.exam_max_var.get())
+        except (ValueError, TypeError):
+            messagebox.showerror("Exam marks", "Use a real YYYY-MM-DD date and marks between zero and the maximum.", parent=self)
+            return
+        DATA.setdefault("exam_results", []).append({
+            "id": str(time.time_ns()), "title": title, "subject": subject,
+            "date": exam_day, "score": score, "maximum": maximum,
+        })
+        if not any(str(item).casefold() == subject.casefold() for item in DATA.setdefault("study_subjects", [])):
+            DATA["study_subjects"].append(subject)
+        self.exam_title_var.set("")
+        self.exam_score_var.set("")
+        save_data()
+        self.refresh_study_page()
+
+    def delete_exam_result(self):
+        selected = self.exam_tree.selection() if hasattr(self, "exam_tree") else ()
+        if not selected:
+            messagebox.showinfo("Exam marks", "Select a saved mark first.", parent=self)
+            return
+        result = next((item for item in DATA.get("exam_results", []) if item.get("id") == selected[0]), None)
+        if result:
+            DATA["exam_results"].remove(result)
+            save_data()
+            self.refresh_study_page()
+
+    def refresh_study_page(self):
+        if not hasattr(self, "study_chapter_tree") or not self.study_chapter_tree.winfo_exists():
+            return
+        subjects = DATA.get("study_subjects", [])
+        self.chapter_subject_box.configure(values=subjects)
+        if self.chapter_subject_var.get() not in subjects:
+            self.chapter_subject_var.set(subjects[0] if subjects else "")
+        self.study_subject_list.config(text=("Subjects: " + ", ".join(subjects)) if subjects else "Add your subjects to organize study topics.")
+        subject_rows = []
+        schedules = [DATA.get(key, []) for key in ("weekday_schedule", "home_schedule", "weekend_schedule", "holiday_schedule")]
+        schedules.extend(DATA.get("weekday_schedule_overrides", {}).values())
+        known_subjects = {str(item).casefold() for item in subjects}
+        for rows in schedules:
+            if not isinstance(rows, list):
+                continue
+            try:
+                parsed = parse_schedule(rows, include_duration=True)
+            except ValueError:
+                continue
+            for clock, activity, _duration in parsed:
+                meta = DATA.get("schedule_item_meta", {}).get(activity, {})
+                subject = str(meta.get("subject", "")).strip()
+                if subject and subject.casefold() in known_subjects:
+                    subject_rows.append(f"{subject} · {self.display_clock(clock)} — {activity}")
+        unique_rows = list(dict.fromkeys(subject_rows))
+        self.study_schedule_list.config(text="\n".join(unique_rows[:16]) if unique_rows else "No subject-linked study blocks yet.")
+        for tree in (self.study_chapter_tree, self.exam_tree):
+            for row in tree.get_children():
+                tree.delete(row)
+        chapters = DATA.get("study_chapters", [])
+        for index, chapter in enumerate(chapters):
+            if isinstance(chapter, dict):
+                iid = str(chapter.get("id") or f"chapter-{index}")
+                self.study_chapter_tree.insert("", "end", iid=iid,
+                    values=(chapter.get("subject", ""), chapter.get("title", ""), "Done" if chapter.get("done") else "To do"))
+        done, total = chapter_progress(chapters)
+        self.chapter_progress_label.config(text=f"{done} of {total} chapters complete")
+        exams = sorted(DATA.get("exam_results", []), key=lambda item: str(item.get("date", "")), reverse=True)
+        for index, exam in enumerate(exams):
+            if isinstance(exam, dict):
+                iid = str(exam.get("id") or f"exam-{index}")
+                self.exam_tree.insert("", "end", iid=iid, values=(exam.get("date", ""), exam.get("title", ""),
+                    exam.get("subject", ""), f"{exam.get('score', 0):g} / {exam.get('maximum', 0):g}"))
+        totals = study_totals(DATA.get("focus_sessions", {}))
+        self.study_report_label.config(text=(f"Today: {totals['today']} min   •   Last 7 days: {totals['week']} min   •   This month: {totals['month']} min"))
+        by_subject = subject_totals(DATA.get("focus_sessions", {}))
+        chapter_parts = []
+        for subject in subjects:
+            subject_done, subject_total = chapter_progress(chapters, subject)
+            if subject_total:
+                chapter_parts.append(f"{subject}: {subject_done}/{subject_total} chapters")
+        study_parts = [f"{name}: {minutes} min" for name, minutes in sorted(by_subject.items(), key=lambda pair: pair[0].casefold())]
+        mark_parts = []
+        for subject in subjects:
+            marks = [item for item in exams if item.get("subject") == subject and item.get("maximum", 0)]
+            if marks:
+                avg = sum(float(item.get("score", 0)) / float(item["maximum"]) for item in marks) / len(marks) * 100
+                mark_parts.append(f"{subject}: {avg:.0f}% average")
+        report = chapter_parts + study_parts + mark_parts
+        self.study_subject_report.config(text="   •   ".join(report) if report else "Your subject progress will appear here as you add chapters, sessions, and marks.")
+        self.draw_subject_progress(chapters, subjects)
+
+    def draw_subject_progress(self, chapters, subjects):
+        """Draw a small accessible chapter-completion chart without extra packages."""
+        canvas = getattr(self, "study_progress_chart", None)
+        if canvas is None or not canvas.winfo_exists():
+            return
+        canvas.delete("all")
+        values = [(subject, *chapter_progress(chapters, subject)) for subject in subjects]
+        values = [(name, done, total) for name, done, total in values if total]
+        if not values:
+            canvas.configure(height=28)
+            canvas.create_text(4, 14, text="Add chapter checklists to see subject progress.", anchor="w",
+                               fill=self.theme["muted"], font=("Segoe UI", 9))
+            return
+        row_height = 25
+        canvas.configure(height=min(250, len(values) * row_height + 4), scrollregion=(0, 0, 700, len(values) * row_height + 4))
+        width = max(240, canvas.winfo_width())
+        for index, (name, done, total) in enumerate(values[:9]):
+            y = 14 + index * row_height
+            canvas.create_text(4, y, text=str(name)[:18], anchor="w", fill=self.theme["fg"], font=("Segoe UI", 9))
+            left, right = min(175, width * .34), max(min(175, width * .34) + 1, width - 75)
+            canvas.create_rectangle(left, y - 6, right, y + 6, outline=self.theme["border"], fill=self.theme["panel2"])
+            canvas.create_rectangle(left, y - 6, left + (right-left) * done / total, y + 6,
+                                    outline="", fill=self.theme["accent"])
+            canvas.create_text(width - 8, y, text=f"{done}/{total}", anchor="e", fill=self.theme["muted"], font=("Segoe UI", 9))
+
     def add_task_from_template(self):
         templates = DATA.get("task_templates", [])
         if not templates:
@@ -2021,6 +2400,15 @@ class DailyFit(tk.Tk):
         focus_row.pack(anchor="w", pady=5)
         self.label(focus_row, "Minutes", 10, self.theme["fg"], bg=self.theme["panel"]).pack(side="left")
         tk.Entry(focus_row, textvariable=self.focus_minutes_var, width=6).pack(side="left", padx=5)
+        self.focus_subject_var = tk.StringVar(value="Unassigned")
+        ttk.Combobox(focus_row, textvariable=self.focus_subject_var,
+                     values=["Unassigned", *DATA.get("study_subjects", [])],
+                     state="readonly", width=18).pack(side="left", padx=5)
+        presets = tk.Frame(focus_inner, bg=self.theme["panel"])
+        presets.pack(anchor="w", pady=(0, 4))
+        self.label(presets, "Quick length:", 9, self.theme["muted"], bg=self.theme["panel"]).pack(side="left", padx=(0, 4))
+        for preset in (15, 25, 45, 60):
+            self.button(presets, f"{preset} min", lambda value=preset: self.focus_minutes_var.set(str(value))).pack(side="left", padx=2)
         self.focus_label = self.label(focus_inner, "25:00", 30, self.theme["fg"], True)
         self.focus_label.pack(anchor="w", pady=6)
         focus_actions = tk.Frame(focus_inner, bg=self.theme["panel"])
@@ -2109,6 +2497,7 @@ class DailyFit(tk.Tk):
             save_data()
             self.focus_remaining = minutes * 60
             self.focus_session_start = datetime.now()
+            self.focus_session_subject = getattr(self, "focus_subject_var", tk.StringVar(value="Unassigned")).get().strip() or "Unassigned"
         self.focus_running = True
         self.update_focus_timer()
 
@@ -2127,7 +2516,10 @@ class DailyFit(tk.Tk):
         if self.focus_remaining <= 0:
             self.focus_running = False
             DATA.setdefault("focus_sessions", {}).setdefault(day_key(), []).append(
-                {"minutes": max(1, int(self.focus_minutes_var.get())), "completed": True}
+                {"minutes": max(1, int(self.focus_minutes_var.get())), "completed": True,
+                 "subject": getattr(self, "focus_session_subject", "Unassigned"),
+                 "started_at": getattr(self, "focus_session_start", datetime.now()).isoformat(timespec="minutes"),
+                 "completed_at": datetime.now().isoformat(timespec="minutes")}
             )
             save_data()
             self.show_notification("Study timer", "Your study timer is finished. Take a break if you want.")
@@ -2137,6 +2529,33 @@ class DailyFit(tk.Tk):
             self.focus_label.config(text=f"{self.focus_remaining//60:02}:{self.focus_remaining%60:02}")
         self.focus_remaining -= 1
         self.after(1000, self.update_focus_timer)
+
+    def report_callback_exception(self, exc, value, tb):
+        details = "".join(traceback.format_exception(exc, value, tb))[-6000:]
+        try:
+            APP_DIR.mkdir(parents=True, exist_ok=True)
+            log_path = APP_DIR / "errors.log"
+            if log_path.exists() and log_path.stat().st_size > 500_000:
+                log_path.replace(APP_DIR / "errors-previous.log")
+            with log_path.open("a", encoding="utf-8") as log:
+                log.write(f"\n[{datetime.now().isoformat(timespec='seconds')}]\n{details}\n")
+        except OSError:
+            pass
+        try:
+            messagebox.showerror("DailyFit error", "DailyFit hit a problem while handling that action. Your saved data was not intentionally cleared. A local error log may help with troubleshooting.", parent=self)
+        except tk.TclError:
+            pass
+
+    def show_update_failure(self):
+        marker = APP_DIR / "update_failure.txt"
+        try:
+            if not marker.exists():
+                return
+            details = marker.read_text(encoding="utf-8", errors="replace")[:1500]
+            marker.unlink(missing_ok=True)
+            messagebox.showwarning("Update rolled back", "DailyFit restored the previous app file after the new version failed to start.\n\n" + details, parent=self)
+        except OSError:
+            messagebox.showwarning("Update rolled back", "DailyFit restored the previous app file after the new version failed to start.", parent=self)
 
     def refresh_focus_summary(self):
         if not hasattr(self, "focus_summary") or not self.focus_summary.winfo_exists():
@@ -2239,6 +2658,7 @@ class DailyFit(tk.Tk):
         entry.pack(side="left", ipady=6)
         self.notes_search_var.trace_add("write", lambda *_: self.refresh_notes_list())
         self.button(bar, "+ New note", self.new_note, primary=True).pack(side="left", padx=6)
+        self.button(bar, "New from template…", self.new_note_from_template).pack(side="left", padx=3)
         self.button(bar, "Save", self.save_notes).pack(side="left", padx=3)
         self.notes_archived_var = tk.BooleanVar(value=False)
         tk.Checkbutton(bar, text="Show archived", variable=self.notes_archived_var,
@@ -2381,6 +2801,36 @@ class DailyFit(tk.Tk):
                 self.notes_list.selection_clear(0, "end")
                 self.notes_list.selection_set(idx)
                 self.select_note()
+
+    def new_note_from_template(self):
+        templates = {
+            "Study notes": ("Study notes", "Study", "study, revision",
+                            "Subject:\nChapter / topic:\n\nKey ideas:\n\nQuestions to review:\n"),
+            "Daily journal": ("Daily journal", "Journal", "journal",
+                              "Today I want to remember:\n\nSomething I learned:\n\nOne small plan for tomorrow:\n"),
+            "Weekly reflection": ("Weekly reflection", "Reflection", "weekly",
+                                  "A good moment this week:\n\nSomething I learned:\n\nOne thing I want to try next week:\n"),
+        }
+        choice = simpledialog.askstring("Note template", "Choose: " + ", ".join(templates),
+                                        initialvalue="Study notes", parent=self)
+        if choice is None:
+            return
+        template = templates.get(choice.strip())
+        if not template:
+            messagebox.showerror("Note template", "Choose a template name shown in the prompt.", parent=self)
+            return
+        self.new_note()
+        note = self.current_note()
+        if not note:
+            return
+        note.update({"title": template[0], "category": template[1], "tags": template[2], "body": template[3]})
+        self.note_title_var.set(template[0])
+        self.note_category_var.set(template[1])
+        self.note_tags_var.set(template[2])
+        self.notes_box.delete("1.0", "end")
+        self.notes_box.insert("1.0", template[3])
+        self.save_notes_silent()
+        self.notes_box.mark_set("insert", "end")
 
     def save_notes(self):
         note = self.current_note()
@@ -2537,6 +2987,8 @@ class DailyFit(tk.Tk):
         self.button(row, "Set one-time plan", self.set_one_time_plan).pack(side="left", padx=4)
         self.button(row, "Add event", self.add_calendar_event).pack(side="left", padx=4)
         self.button(row, "Edit / delete event", self.manage_calendar_event).pack(side="left", padx=4)
+        self.button(row, "Duplicate event", self.duplicate_calendar_event).pack(side="left", padx=4)
+        self.button(row, "Export events CSV…", self.export_calendar_events).pack(side="left", padx=4)
         link = tk.Label(
             self.page_host,
             text="Calendar data: NepDate • MIT open source • informational, not official. Tithi and event details cover BS 2077-01-01 through 2084-08-20; BS/AD date conversion covers a wider range.",
@@ -2728,6 +3180,9 @@ class DailyFit(tk.Tk):
         if repeat not in {"Never", "Daily", "Weekly", "Monthly", "Yearly"}:
             messagebox.showerror("Repeat option", "Choose Never, Daily, Weekly, Monthly, or Yearly.", parent=self)
             return
+        event_color = colorchooser.askcolor(color=self.theme["accent"], title="Choose event color", parent=self)[1]
+        if event_color is None:
+            event_color = self.theme["accent"]
         reminder = simpledialog.askstring("Event reminder", "Reminder minutes before (0 for none):", initialvalue="0", parent=self)
         if reminder is None:
             return
@@ -2740,9 +3195,67 @@ class DailyFit(tk.Tk):
             "id": str(int(time.time() * 1000)), "title": title.strip()[:100],
             "date": date_text.strip(), "description": description.strip()[:500],
             "all_day": all_day, "time": event_time, "repeat": repeat, "reminder_minutes": reminder,
+            "color": event_color,
         })
         save_data()
         self.load_calendar()
+
+    def duplicate_calendar_event(self):
+        selected = self.selected_calendar_ad
+        events = [event for event in DATA.get("calendar_events", [])
+                  if isinstance(event, dict) and (not selected or any(item.get("id") == event.get("id")
+                                                                        for item in self.events_for_date(selected)))]
+        if not events:
+            messagebox.showinfo("Duplicate event", "Select a date with one of your saved events first.", parent=self)
+            return
+        options = [f"{event.get('date', '')} — {event.get('title', 'Event')}" for event in events]
+        choice = simpledialog.askstring("Duplicate event", "Choose an event by number:\n" +
+            "\n".join(f"{i+1}. {label}" for i, label in enumerate(options)), parent=self)
+        if choice is None:
+            return
+        try:
+            source = events[int(choice) - 1]
+        except (ValueError, IndexError):
+            messagebox.showerror("Duplicate event", "Enter one of the listed numbers.", parent=self)
+            return
+        suggested = date.today().isoformat()
+        try:
+            suggested = (date.fromisoformat(source.get("date", suggested)) + timedelta(days=1)).isoformat()
+        except (TypeError, ValueError, OverflowError):
+            pass
+        target = simpledialog.askstring("Duplicate event", "New date (YYYY-MM-DD):", initialvalue=suggested, parent=self)
+        if target is None:
+            return
+        try:
+            date.fromisoformat(target.strip())
+        except ValueError:
+            messagebox.showerror("Date format", "Enter a date as YYYY-MM-DD.", parent=self)
+            return
+        duplicate = copy.deepcopy(source)
+        duplicate["id"] = str(time.time_ns())
+        duplicate["date"] = target.strip()
+        duplicate["repeat"] = "Never"
+        DATA.setdefault("calendar_events", []).append(duplicate)
+        save_data()
+        self.load_calendar()
+
+    def export_calendar_events(self):
+        path = filedialog.asksaveasfilename(parent=self, title="Export calendar events",
+            defaultextension=".csv", filetypes=[("CSV files", "*.csv")],
+            initialfile=f"DailyFit-calendar-{date.today().isoformat()}.csv")
+        if not path:
+            return
+        columns = ("date", "time", "title", "description", "all_day", "repeat", "reminder_minutes", "color")
+        try:
+            with Path(path).open("w", newline="", encoding="utf-8-sig") as stream:
+                writer = csv.DictWriter(stream, fieldnames=columns, extrasaction="ignore")
+                writer.writeheader()
+                for event in DATA.get("calendar_events", []):
+                    if isinstance(event, dict):
+                        writer.writerow(event)
+            messagebox.showinfo("Calendar exported", "Your saved events were exported as CSV.", parent=self)
+        except (OSError, csv.Error) as exc:
+            messagebox.showerror("Calendar export failed", str(exc), parent=self)
 
     def load_calendar(self, force=False):
         if self.calendar_loading:
@@ -2858,7 +3371,9 @@ class DailyFit(tk.Tk):
                 row = 1
             else:
                 row = ((first_weekday - week_offset) % 7 + (bs_day - 1)) // 7 + 1
-            events = list(item.get("events", []) or []) + self.events_for_date(ad)
+            personal_events = self.events_for_date(ad)
+            patro_events = list(item.get("events", []) or [])
+            events = patro_events + personal_events
             names = [self.event_name(event, language) for event in events]
             tithi = (item.get("text", {}).get("tithi", {}) or {}).get(language, "")
             is_holiday = bool(item.get("holiday")) or any(
@@ -2888,8 +3403,9 @@ class DailyFit(tk.Tk):
                 font=("Segoe UI" if english else "Nirmala UI", 10, "bold"), anchor="w"
             )
             title.pack(fill="x", padx=4, pady=(2, 0))
-            detail_parts = [part for part in [tithi, ", ".join(names[:2]) if names else ""] if part]
-            if is_holiday and not names:
+            detail_parts = [part for part in [tithi, ", ".join(
+                [self.event_name(event, language) for event in patro_events[:2]]) if patro_events else ""] if part]
+            if is_holiday and not patro_events:
                 detail_parts.append("बिदा")
             detail = "\n".join(detail_parts)
             sub = tk.Label(
@@ -2897,6 +3413,14 @@ class DailyFit(tk.Tk):
                 font=("Segoe UI" if english else "Nirmala UI", 8), anchor="w", justify="left", wraplength=92
             )
             sub.pack(fill="x", padx=4)
+            for saved_event in personal_events[:2]:
+                event_color = saved_event.get("color", self.theme["accent"])
+                if not isinstance(event_color, str) or not re.fullmatch(r"#[0-9A-Fa-f]{6}", event_color):
+                    event_color = self.theme["accent"]
+                marker = tk.Label(frame, text=f"● {saved_event.get('title', 'Event')}", bg=bg,
+                                  fg=event_color, font=("Segoe UI", 8), anchor="w", wraplength=92)
+                marker.pack(fill="x", padx=4)
+                marker.bind("<Button-1>", lambda _e, selected=ad: self.select_calendar_date(selected))
             self.month_days.append(ad)
             self.calendar_days_by_ad[ad] = item
             self.calendar_cell_frames[ad] = frame
@@ -2995,6 +3519,16 @@ class DailyFit(tk.Tk):
     def page_settings(self):
         self.label(self.page_host, "Personal settings stay on this computer. Your logs, notes and timetable are never uploaded.",
                    10, self.theme["muted"]).pack(anchor="w", pady=(0, 10))
+        settings_search = tk.Frame(self.page_host, bg=self.theme["bg"])
+        settings_search.pack(fill="x", pady=(0, 8))
+        self.settings_search_var = tk.StringVar()
+        search_entry = tk.Entry(settings_search, textvariable=self.settings_search_var, width=38,
+                                bg=self.theme["panel"], fg=self.theme["fg"],
+                                insertbackground=self.theme["fg"], relief="flat")
+        search_entry.pack(side="left", ipady=6)
+        search_entry.bind("<Return>", lambda _event: self.search_settings_controls())
+        self.add_tooltip(search_entry, "Type a setting label and press Enter to jump to it.")
+        self.button(settings_search, "Find setting", self.search_settings_controls).pack(side="left", padx=5)
         _, inner = self.card(self.page_host)
         self.label(inner, "APPEARANCE", 9, self.theme["muted"], True).pack(anchor="w")
         for name in (*THEMES.keys(), "Auto"):
@@ -3024,7 +3558,7 @@ class DailyFit(tk.Tk):
         page_row.pack(fill="x", pady=4)
         tk.Label(page_row, text="Open this page at launch", bg=self.theme["panel"], fg=self.theme["fg"]).pack(side="left")
         ttk.Combobox(page_row, textvariable=self.start_page_var,
-                     values=["Dashboard", "Timetable", "Tasks", "Habits", "History", "Trainer", "Calendar", "Notes"],
+                     values=["Dashboard", "Timetable", "Tasks", "Study", "Habits", "History", "Trainer", "Calendar", "Notes"],
                      width=14, state="readonly").pack(side="left", padx=6)
         self.high_contrast_var = tk.BooleanVar(value=bool(DATA.get("high_contrast", False)))
         tk.Checkbutton(page_row, text="High contrast", variable=self.high_contrast_var,
@@ -3032,18 +3566,36 @@ class DailyFit(tk.Tk):
                        activebackground=self.theme["panel"], activeforeground=self.theme["fg"]).pack(side="left", padx=8)
         self.button(page_row, "Choose accent color…", self.choose_accent_color).pack(side="left", padx=5)
         self.button(page_row, "Save appearance", self.save_appearance, primary=True).pack(side="left", padx=5)
+        shortcuts_frame = tk.Frame(inner, bg=self.theme["panel"])
+        shortcuts_frame.pack(fill="x", pady=(7, 2))
+        self.label(shortcuts_frame, "Custom page shortcuts (Ctrl + number)", 9,
+                   self.theme["muted"], bg=self.theme["panel"]).pack(anchor="w")
+        shortcut_grid = tk.Frame(shortcuts_frame, bg=self.theme["panel"])
+        shortcut_grid.pack(anchor="w", pady=3)
+        page_values = ["None", "Dashboard", "Timetable", "Tasks", "Study", "Habits", "History", "Trainer", "Calendar", "Notes", "Settings"]
+        saved_shortcuts = DATA.get("page_shortcuts", DEFAULTS["page_shortcuts"])
+        self.page_shortcut_vars = {}
+        for idx in range(1, 10):
+            variable = tk.StringVar(value=saved_shortcuts.get(str(idx), "None"))
+            self.page_shortcut_vars[str(idx)] = variable
+            tk.Label(shortcut_grid, text=f"Ctrl+{idx}", bg=self.theme["panel"], fg=self.theme["fg"]).grid(row=(idx-1)//3, column=((idx-1)%3)*2, padx=(4, 2), pady=2, sticky="w")
+            ttk.Combobox(shortcut_grid, textvariable=variable, values=page_values, width=12,
+                         state="readonly").grid(row=(idx-1)//3, column=((idx-1)%3)*2+1, padx=(0, 8), pady=2)
+        self.button(shortcuts_frame, "Save shortcuts", self.save_page_shortcuts).pack(anchor="w", pady=(2, 0))
+        self.button(shortcuts_frame, "Open compact study widget…", self.open_compact_widget).pack(anchor="w", pady=(3, 0))
         widgets_frame = tk.Frame(inner, bg=self.theme["panel"])
         widgets_frame.pack(fill="x", pady=(8, 2))
         self.label(widgets_frame, "Dashboard cards (select, then move up/down)", 9,
                    self.theme["muted"], bg=self.theme["panel"]).pack(anchor="w")
         order = DATA.get("dashboard_order", list(DEFAULTS["dashboard_order"]))
-        self.dashboard_order_list = tk.Listbox(widgets_frame, height=4, width=20, exportselection=False,
+        self.dashboard_order_list = tk.Listbox(widgets_frame, height=5, width=20, exportselection=False,
                                                bg=self.theme["panel2"], fg=self.theme["fg"], relief="flat")
         self.dashboard_order_list.pack(side="left", pady=4)
         self.dashboard_order_list.bind("<B1-Motion>", self.drag_dashboard_card)
         self.dashboard_widget_vars = {}
         for key, title in (("counters", "Counters"), ("timetable", "Timetable"),
-                           ("periods", "Current / next"), ("nepali", "Nepali Patro")):
+                           ("periods", "Current / next"), ("exams", "Upcoming exams"),
+                           ("nepali", "Nepali Patro")):
             var = tk.BooleanVar(value=bool(DATA.get("dashboard_widgets", {}).get(key, True)))
             self.dashboard_widget_vars[key] = var
             tk.Checkbutton(widgets_frame, text=title, variable=var, bg=self.theme["panel"], fg=self.theme["fg"],
@@ -3180,6 +3732,8 @@ class DailyFit(tk.Tk):
         self.label(inner, "PRIVATE DATA BACKUP", 9, self.theme["muted"], True).pack(anchor="w")
         self.label(inner, "Backups stay on this PC unless you choose an export location. DailyFit never uploads your notes, tasks, or timetable.",
                    9, self.theme["muted"], wraplength=700).pack(anchor="w", pady=4)
+        self.backup_status_label = self.label(inner, self.backup_status_text(), 9, self.theme["fg"], wraplength=700)
+        self.backup_status_label.pack(anchor="w", pady=(2, 5))
         backup_row = tk.Frame(inner, bg=self.theme["panel"])
         backup_row.pack(anchor="w", pady=4)
         self.button(backup_row, "Export backup…", self.export_backup, primary=True).pack(side="left", padx=(0, 4))
@@ -3188,7 +3742,96 @@ class DailyFit(tk.Tk):
         self.button(inner, "Clear all saved app data…", self.clear_all_data).pack(anchor="w", pady=4)
         self.button(inner, "Clear automatic backups…", self.clear_backups).pack(anchor="w", pady=4)
         self.button(inner, "About and open-source notices", self.show_open_source_notices).pack(anchor="w", pady=4)
+        self.button(inner, "Help center and keyboard shortcuts", self.show_help_center).pack(anchor="w", pady=4)
+        self.button(inner, "Export private diagnostic report…", self.export_diagnostic_report).pack(anchor="w", pady=4)
         self.button(self.page_host, "Exit DailyFit completely", self.exit_app).pack(anchor="e", pady=10)
+
+    def show_help_center(self):
+        window = tk.Toplevel(self)
+        window.title("DailyFit help")
+        window.transient(self)
+        window.geometry("620x470")
+        window.configure(bg=self.theme["bg"])
+        self.label(window, "DAILYFIT HELP", 16, self.theme["accent"], True).pack(anchor="w", padx=20, pady=(18, 8))
+        guide = tk.Text(window, wrap="word", height=16, bg=self.theme["panel"], fg=self.theme["fg"],
+                        insertbackground=self.theme["fg"], relief="flat", padx=14, pady=12)
+        guide.pack(fill="both", expand=True, padx=20, pady=5)
+        guide.insert("1.0", (
+            "Getting started\n"
+            "• Dashboard shows today’s local timetable and counters. Use Timetable to edit a plan.\n"
+            "• Tasks stores homework, due dates, priorities and exam countdowns. Study tracks subjects, chapters and marks.\n"
+            "• Calendar stores your events; Notes stores private notes and reflections on this computer.\n"
+            "• Settings lets you change the appearance, quiet hours, reminders and backups. Export a backup before moving to another PC.\n\n"
+            "Keyboard shortcuts\n"
+            "• Ctrl+K — open quick actions or search local records.\n"
+            "• Ctrl+1…Ctrl+9 — open Dashboard, Timetable, Tasks, Study, Habits, History, Trainer, Calendar or Notes.\n"
+            "• In Calendar, Alt+Left / Alt+Right moves by the selected calendar view; Alt+Home returns to today.\n\n"
+            "Privacy and recovery\n"
+            "DailyFit does not upload your notes or planner data. The update checker contacts the public GitHub release page only when it checks for updates. Keep backup files private. If saved data needs repair, DailyFit keeps a safety copy and tells you where to find it."
+        ))
+        guide.configure(state="disabled")
+        self.button(window, "Close", window.destroy).pack(anchor="e", padx=20, pady=(0, 14))
+
+    def export_diagnostic_report(self):
+        path = filedialog.asksaveasfilename(parent=self, title="Export private diagnostic report",
+            defaultextension=".txt", filetypes=[("Text files", "*.txt")],
+            initialfile=f"DailyFit-diagnostics-{date.today().isoformat()}.txt")
+        if not path:
+            return
+        try:
+            backup_folder = Path(DATA.get("backup_dir") or BACKUP_DIR)
+            backup_count = sum(1 for item in backup_folder.glob("DailyFit-*.json") if item.is_file()) if backup_folder.exists() else 0
+            dependency_status = {}
+            for name in ("winotify", "pystray", "PIL", "nepdate", "nepdate_patro"):
+                try:
+                    dependency_status[name] = "available" if importlib.util.find_spec(name) else "missing"
+                except (ImportError, ValueError, ModuleNotFoundError):
+                    dependency_status[name] = "missing"
+            report = [
+                f"DailyFit version: {APP_VERSION}",
+                f"Python version: {sys.version.split()[0]}",
+                f"Platform: {sys.platform}",
+                f"Data schema: {DATA.get('data_schema_version', 0)}",
+                f"Saved data file exists: {DATA_FILE.exists()}",
+                f"Automatic backup files: {backup_count}",
+                f"Saved record counts: tasks={len(DATA.get('tasks', []))}, notes={len(DATA.get('notes_entries', []))}, events={len(DATA.get('calendar_events', []))}, study chapters={len(DATA.get('study_chapters', []))}",
+                "Optional dependency status: " + ", ".join(f"{name}={status}" for name, status in dependency_status.items()),
+                "This report excludes note text, task titles, timetable entries, and personal log contents.",
+            ]
+            Path(path).write_text("\n".join(report) + "\n", encoding="utf-8")
+            messagebox.showinfo("Diagnostic report", "The local-only diagnostic report was saved.", parent=self)
+        except OSError as exc:
+            messagebox.showerror("Diagnostic report failed", str(exc), parent=self)
+
+    def search_settings_controls(self):
+        query = self.settings_search_var.get().strip().casefold()
+        if not query:
+            return
+        found = []
+        def visit(widget):
+            try:
+                text = str(widget.cget("text"))
+            except (tk.TclError, AttributeError):
+                text = ""
+            if query in text.casefold():
+                found.append(widget)
+            for child in widget.winfo_children():
+                visit(child)
+        visit(self.page_host)
+        if not found:
+            messagebox.showinfo("Settings search", "No setting label matched. Try a shorter word such as theme, date, reminder, backup, or update.", parent=self)
+            return
+        self.update_idletasks()
+        canvas = self.page_scroll_canvas
+        bounds = canvas.bbox("all")
+        content_height = max(1, bounds[3] - bounds[1]) if bounds else 1
+        viewport_offset = canvas.yview()[0] * content_height
+        target_y = viewport_offset + found[0].winfo_rooty() - canvas.winfo_rooty()
+        canvas.yview_moveto(max(0, min(1, target_y / content_height)))
+        try:
+            found[0].focus_set()
+        except tk.TclError:
+            pass
 
     def set_theme(self, name):
         DATA["theme"] = name
@@ -3212,6 +3855,32 @@ class DailyFit(tk.Tk):
         DATA["high_contrast"] = bool(self.high_contrast_var.get())
         save_data()
         self.rebuild_theme()
+
+    def save_page_shortcuts(self):
+        allowed = {"Dashboard", "Timetable", "Tasks", "Study", "Habits", "History", "Trainer", "Calendar", "Notes", "Settings"}
+        values = {}
+        for key, variable in getattr(self, "page_shortcut_vars", {}).items():
+            value = variable.get()
+            values[key] = value if value in allowed else ""
+        DATA["page_shortcuts"] = values
+        save_data()
+        messagebox.showinfo("Shortcuts saved", "Ctrl+1 through Ctrl+9 now open the pages you selected.", parent=self)
+
+    def backup_status_text(self):
+        folder = Path(DATA.get("backup_dir") or BACKUP_DIR)
+        try:
+            backups = sorted((path for path in folder.glob("DailyFit-*.json") if path.is_file()),
+                             key=lambda path: path.stat().st_mtime, reverse=True)
+        except OSError:
+            backups = []
+        if not backups:
+            return f"Backup status: no local backup found yet. Backup folder: {folder}"
+        latest = backups[0]
+        try:
+            stamp = datetime.fromtimestamp(latest.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+        except OSError:
+            stamp = "time unavailable"
+        return f"Backup status: {len(backups)} local backup file(s). Latest: {latest.name} ({stamp}). Folder: {folder}"
 
     def move_dashboard_card(self, offset):
         selection = self.dashboard_order_list.curselection()
@@ -3329,7 +3998,7 @@ class DailyFit(tk.Tk):
             return
         try:
             save_data()
-            Path(path).write_text(json.dumps(DATA, ensure_ascii=False, indent=2), encoding="utf-8")
+            atomic_save_json(Path(path), DATA)
             messagebox.showinfo("Backup exported", "Your backup was saved. Keep this file private.", parent=self)
         except OSError as exc:
             messagebox.showerror("Backup failed", str(exc), parent=self)
@@ -3350,6 +4019,7 @@ class DailyFit(tk.Tk):
             incoming = json.loads(Path(path).read_text(encoding="utf-8"))
             if not isinstance(incoming, dict) or not any(key in incoming for key in ("weekday_schedule", "tasks", "notes_entries")):
                 raise ValueError("This file does not look like a DailyFit backup.")
+            restored = merge_and_validate(DEFAULTS, incoming)
         except (OSError, ValueError) as exc:
             messagebox.showerror("Backup not restored", str(exc), parent=self)
             return
@@ -3365,23 +4035,30 @@ class DailyFit(tk.Tk):
             return
         if not messagebox.askyesno("Restore backup", "This replaces the current app data. A safety backup will be created first. Continue?", parent=self):
             return
-        self.write_backup_copy()
-        restored = copy.deepcopy(DEFAULTS)
-        restored.update(incoming)
+        try:
+            self.write_backup_copy()
+        except OSError as exc:
+            messagebox.showerror("Backup not restored", f"DailyFit could not create the safety copy: {exc}", parent=self)
+            return
+        previous = copy.deepcopy(DATA)
         DATA.clear()
         DATA.update(restored)
-        save_data()
+        try:
+            save_data()
+        except OSError as exc:
+            DATA.clear()
+            DATA.update(previous)
+            messagebox.showerror("Backup not restored", f"DailyFit could not save the restored data. Your current data remains loaded.\n\n{exc}", parent=self)
+            return
         messagebox.showinfo("Backup restored", "Saved app data was restored.", parent=self)
         self.show_page("Dashboard")
 
     def write_backup_copy(self):
-        try:
-            BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-            if DATA_FILE.exists():
-                target = BACKUP_DIR / f"DailyFit-before-restore-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
-                shutil.copy2(DATA_FILE, target)
-        except OSError:
-            pass
+        if not DATA_FILE.exists():
+            return
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        target = BACKUP_DIR / f"DailyFit-before-restore-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.json"
+        shutil.copy2(DATA_FILE, target)
 
     def clear_all_data(self):
         if not messagebox.askyesno("Clear saved data", "This permanently removes your timetable, notes, tasks, habits, calendar events and tracking logs from this app. Your export and automatic backups are kept. Continue?", parent=self):
@@ -3770,14 +4447,13 @@ class DailyFit(tk.Tk):
         repo = DATA.get("github_repo", "").strip()
         if not repo:
             if not silent:
-                messagebox.showinfo("Update setup", "Add your public GitHub repository in Settings first.",
-                                    parent=self)
+                messagebox.showinfo("Update setup", "Add your public GitHub repository in Settings first.", parent=self)
             return
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
             if not silent:
-                messagebox.showerror("Repository", "The repository must look like username/repository.",
-                                     parent=self)
+                messagebox.showerror("Repository", "The repository must look like username/repository.", parent=self)
             return
+
         def worker():
             try:
                 url = f"https://api.github.com/repos/{repo}/releases/latest"
@@ -3785,13 +4461,18 @@ class DailyFit(tk.Tk):
                     "Accept": "application/vnd.github+json", "User-Agent": "DailyFit-Updater"
                 })
                 with urllib.request.urlopen(req, timeout=15) as response:
-                    release = json.loads(response.read().decode("utf-8"))
-                tag = str(release.get("tag_name", "")).lstrip("vV")
-                if version_tuple(tag) <= version_tuple(APP_VERSION):
+                    release = json.loads(response.read(1_000_001).decode("utf-8"))
+                if not isinstance(release, dict):
+                    raise ValueError("GitHub returned an invalid release record.")
+                raw_tag = str(release.get("tag_name", ""))
+                latest = version_tuple(raw_tag)
+                installed = version_tuple(APP_VERSION)
+                tag = raw_tag.lstrip("vV")
+                if latest <= installed:
                     result = ("current", tag)
                 else:
                     assets = {a.get("name"): a.get("browser_download_url")
-                              for a in release.get("assets", [])}
+                              for a in release.get("assets", []) if isinstance(a, dict)}
                     exe_url = assets.get("DailyFit.exe")
                     hash_url = assets.get("DailyFit.exe.sha256")
                     release_notes = str(release.get("body", "")).strip()[:4000]
@@ -3801,34 +4482,35 @@ class DailyFit(tk.Tk):
                         result = ("available", tag, exe_url, hash_url, release_notes)
             except Exception as exc:
                 result = ("error", str(exc))
-            self.after(0, lambda: self.handle_update_result(result, silent))
+            try:
+                self.after(0, lambda: self.handle_update_result(result, silent, automatic))
+            except tk.TclError:
+                pass
         threading.Thread(target=worker, daemon=True).start()
 
-    def handle_update_result(self, result, silent):
+    def handle_update_result(self, result, silent, automatic=False):
         status = result[0]
         if status == "current":
             if not silent:
-                messagebox.showinfo("DailyFit is up to date", f"You have v{APP_VERSION}. Latest is v{result[1]}.",
-                                    parent=self)
+                messagebox.showinfo("DailyFit is up to date", f"You have v{APP_VERSION}. Latest is v{result[1]}.", parent=self)
         elif status == "missing_assets":
             if not silent:
                 messagebox.showwarning("Release not ready",
-                    f"GitHub has release {result[1]}, but it does not contain the EXE and SHA-256 files yet.",
-                    parent=self)
+                    f"GitHub has release {result[1]}, but it does not contain the EXE and SHA-256 files yet.", parent=self)
         elif status == "available":
             if not getattr(sys, "frozen", False) or sys.platform != "win32":
                 if not silent:
                     messagebox.showinfo("Update available",
-                        f"Version {result[1]} is available. Install the Windows EXE build to enable one-click self-updating.\n\n{result[4]}",
-                        parent=self)
+                        f"Version {result[1]} is available. Install the Windows EXE build to enable one-click self-updating.\n\n{result[4]}", parent=self)
                 return
-            if not silent and not messagebox.askyesno("Update available",
-                    f"DailyFit v{result[1]} is available. Download and install it now?\n\n{result[4]}", parent=self):
+            prompt = (f"DailyFit v{result[1]} is available. Download and install it now?\n\n"
+                      f"The app will keep a copy of the current EXE and restore it if the replacement fails.\n\n{result[4]}")
+            # Even background checks must ask before downloading or replacing the EXE.
+            if not messagebox.askyesno("Update available", prompt, parent=self):
                 return
             self.download_and_apply_update(result[1], result[2], result[3], result[4])
-        elif status == "error":
-            if not silent:
-                messagebox.showerror("Update check failed", result[1], parent=self)
+        elif status == "error" and not silent:
+            messagebox.showerror("Update check failed", result[1], parent=self)
 
     def show_pending_release_notes(self):
         notes = str(DATA.get("pending_release_notes", "")).strip()
@@ -3840,60 +4522,173 @@ class DailyFit(tk.Tk):
             messagebox.showinfo(f"DailyFit v{version} update notes", notes, parent=self)
 
     def download_and_apply_update(self, tag, exe_url, hash_url, release_notes=""):
-        try:
-            headers = {"User-Agent": "DailyFit-Updater"}
-            def get_bytes(url):
-                req = urllib.request.Request(url, headers=headers)
-                with urllib.request.urlopen(req, timeout=60) as response:
-                    return response.read()
-            expected_text = get_bytes(hash_url).decode("utf-8").strip()
-            expected_hash = expected_text.split()[0].lower()
-            if not re.fullmatch(r"[0-9a-f]{64}", expected_hash):
-                raise ValueError("The release checksum file is invalid.")
-            payload = get_bytes(exe_url)
-            actual_hash = hashlib.sha256(payload).hexdigest()
-            if actual_hash != expected_hash:
-                raise ValueError("The downloaded update failed its SHA-256 check.")
-            DATA["pending_release_version"] = tag
-            DATA["pending_release_notes"] = str(release_notes).strip()[:4000]
-            save_data()
-            current_exe = Path(sys.executable).resolve()
-            if not current_exe.is_file():
-                raise OSError("Could not locate the installed EXE.")
-            temp_exe = Path(tempfile.gettempdir()) / "DailyFit_update.exe"
-            temp_exe.write_bytes(payload)
-            bat = Path(tempfile.gettempdir()) / "DailyFit_apply_update.bat"
-            bat.write_text(
-                "@echo off\r\n"
-                "setlocal\r\n"
-                "set \"SRC=" + str(temp_exe) + "\"\r\n"
-                "set \"DST=" + str(current_exe) + "\"\r\n"
-                "timeout /t 2 /nobreak >nul\r\n"
-                "set /a tries=0\r\n"
-                ":retry\r\n"
-                "copy /Y \"%SRC%\" \"%DST%\" >nul\r\n"
-                "if not errorlevel 1 goto done\r\n"
-                "set /a tries+=1\r\n"
-                "if %tries% GEQ 20 goto failed\r\n"
-                "timeout /t 1 /nobreak >nul\r\n"
-                "goto retry\r\n"
-                ":done\r\n"
-                "start \"\" \"%DST%\"\r\n"
-                "del \"%SRC%\" >nul 2>&1\r\n"
-                "del \"%~f0\" >nul 2>&1\r\n"
-                "exit /b 0\r\n"
-                ":failed\r\n"
-                "del \"%SRC%\" >nul 2>&1\r\n"
-                "del \"%~f0\" >nul 2>&1\r\n"
-                "exit /b 1\r\n",
-                encoding="utf-8"
-            )
-            flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-            subprocess.Popen(["cmd.exe", "/c", str(bat)], creationflags=flags,
-                             close_fds=True)
-            self.destroy()
-        except Exception as exc:
-            messagebox.showerror("Update failed", str(exc), parent=self)
+        if not re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?", str(tag)):
+            messagebox.showerror("Update version", "The release version is invalid.", parent=self)
+            return
+        current_exe = Path(sys.executable).resolve()
+        if not current_exe.is_file():
+            messagebox.showerror("Update failed", "Could not locate the installed EXE.", parent=self)
+            return
+        cancel_event = threading.Event()
+        self.update_cancel_event = cancel_event
+        dialog = tk.Toplevel(self)
+        dialog.title("Updating DailyFit")
+        dialog.transient(self)
+        dialog.resizable(False, False)
+        dialog.protocol("WM_DELETE_WINDOW", cancel_event.set)
+        panel = tk.Frame(dialog, bg=self.theme["panel"], padx=20, pady=18)
+        panel.pack(fill="both", expand=True)
+        status = tk.Label(panel, text="Preparing GitHub download…", bg=self.theme["panel"],
+                          fg=self.theme["fg"], anchor="w", width=52)
+        status.pack(fill="x", pady=(0, 8))
+        progress = ttk.Progressbar(panel, mode="determinate", maximum=100, length=380)
+        progress.pack(fill="x", pady=(0, 10))
+        cancel_button = tk.Button(panel, text="Cancel download", command=cancel_event.set,
+                                  bg=self.theme["panel2"], fg=self.theme["fg"], relief="flat", padx=10, pady=6)
+        cancel_button.pack(anchor="e")
+
+        def show_progress(message, percent=None):
+            def update():
+                if not dialog.winfo_exists():
+                    return
+                status.config(text=message)
+                if percent is None:
+                    if str(progress.cget("mode")) != "indeterminate":
+                        progress.configure(mode="indeterminate")
+                        progress.start(10)
+                else:
+                    if str(progress.cget("mode")) == "indeterminate":
+                        progress.stop()
+                        progress.configure(mode="determinate")
+                    progress["value"] = percent
+            try:
+                self.after(0, update)
+            except tk.TclError:
+                pass
+
+        def finish_download(result):
+            if dialog.winfo_exists():
+                dialog.destroy()
+            if result[0] == "cancelled":
+                return
+            if result[0] == "error":
+                messagebox.showerror("Update failed", result[1], parent=self)
+                return
+            staged_path = Path(result[1])
+            try:
+                DATA["pending_release_version"] = tag
+                DATA["pending_release_notes"] = str(release_notes).strip()[:4000]
+                save_data()
+                backup_exe = current_exe.with_name(current_exe.stem + ".previous" + current_exe.suffix)
+                ps_quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+                failure_file = APP_DIR / "update_failure.txt"
+                script = (
+                    "$ErrorActionPreference='Stop'\n"
+                    f"$src={ps_quote(staged_path)}; $dst={ps_quote(current_exe)}; "
+                    f"$bak={ps_quote(backup_exe)}; $failure={ps_quote(failure_file)}\n"
+                    "Start-Sleep -Seconds 2\n"
+                    "$done=$false; $swapped=$false\n"
+                    "for($i=0; $i -lt 25 -and -not $done; $i++){\n"
+                    "  try {\n"
+                    "    if((Test-Path -LiteralPath $dst) -and -not $swapped){ Copy-Item -LiteralPath $dst -Destination $bak -Force }\n"
+                    "    Move-Item -LiteralPath $src -Destination $dst -Force\n"
+                    "    $swapped=$true\n"
+                    "    $p=Start-Process -FilePath $dst -PassThru\n"
+                    "    Start-Sleep -Seconds 3\n"
+                    "    if($p.HasExited){ throw 'The updated app exited during startup.' }\n"
+                    "    Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue\n"
+                    "    Remove-Item -LiteralPath $failure -Force -ErrorAction SilentlyContinue\n"
+                    "    $done=$true\n"
+                    "  } catch {\n"
+                    "    if($swapped -and (Test-Path -LiteralPath $bak)){ "
+                    "Copy-Item -LiteralPath $bak -Destination $dst -Force; "
+                    "Start-Process -FilePath $dst -ErrorAction SilentlyContinue; "
+                    "[IO.File]::WriteAllText($failure, $_.Exception.Message); exit 1 }\n"
+                    "    Start-Sleep -Seconds 1\n"
+                    "  }\n"
+                    "}\n"
+                    "if(-not $done){ if((Test-Path -LiteralPath $bak) -and -not (Test-Path -LiteralPath $dst)){ Move-Item -LiteralPath $bak -Destination $dst -Force }; "
+                    "[IO.File]::WriteAllText($failure, 'Could not replace the app; the previous version remains installed.'); "
+                    "if(Test-Path -LiteralPath $dst){ Start-Process -FilePath $dst -ErrorAction SilentlyContinue }; exit 1 }\n"
+                    "Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue\n"
+                )
+                encoded = __import__("base64").b64encode(script.encode("utf-16le")).decode("ascii")
+                flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+                subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                                  "-EncodedCommand", encoded], creationflags=flags, close_fds=True)
+                self.destroy()
+            except Exception as exc:
+                staged_path.unlink(missing_ok=True)
+                messagebox.showerror("Update failed", str(exc), parent=self)
+
+        def worker():
+            staged_path = None
+            try:
+                headers = {"User-Agent": "DailyFit-Updater"}
+                allowed_hosts = {"github.com", "release-assets.githubusercontent.com"}
+                def request(url):
+                    parsed = urlparse(str(url))
+                    if parsed.scheme != "https" or parsed.hostname not in allowed_hosts:
+                        raise ValueError("Update files must be downloaded from GitHub over HTTPS.")
+                    req = urllib.request.Request(url, headers=headers)
+                    return urllib.request.urlopen(req, timeout=30)
+                show_progress("Verifying the published checksum…", None)
+                with request(hash_url) as response:
+                    if urlparse(response.geturl()).hostname not in allowed_hosts:
+                        raise ValueError("The checksum download left the approved GitHub hosts.")
+                    expected_text = response.read(4097).decode("utf-8").strip()
+                expected_hash = expected_text.split()[0].lower() if expected_text else ""
+                if not re.fullmatch(r"[0-9a-f]{64}", expected_hash):
+                    raise ValueError("The release checksum file is invalid.")
+                if cancel_event.is_set():
+                    self.after(0, lambda: finish_download(("cancelled",)))
+                    return
+                digest = hashlib.sha256()
+                with request(exe_url) as response:
+                    if urlparse(response.geturl()).hostname not in allowed_hosts:
+                        raise ValueError("The app download left the approved GitHub hosts.")
+                    try:
+                        total = int(response.headers.get("Content-Length", "0"))
+                    except ValueError:
+                        total = 0
+                    if total > 256 * 1024 * 1024:
+                        raise ValueError("The update file is larger than the allowed 256 MB limit.")
+                    with tempfile.NamedTemporaryFile(prefix="DailyFit-update-", suffix=".exe", delete=False) as target:
+                        staged_path = Path(target.name)
+                        downloaded = 0
+                        while True:
+                            if cancel_event.is_set():
+                                staged_path.unlink(missing_ok=True)
+                                show_progress("Download cancelled.", 0)
+                                self.after(0, lambda: finish_download(("cancelled",)))
+                                return
+                            chunk = response.read(64 * 1024)
+                            if not chunk:
+                                break
+                            downloaded += len(chunk)
+                            if downloaded > 256 * 1024 * 1024:
+                                raise ValueError("The update file is larger than the allowed 256 MB limit.")
+                            digest.update(chunk)
+                            target.write(chunk)
+                            pct = min(100, int(downloaded * 100 / total)) if total > 0 else None
+                            show_progress(f"Downloading DailyFit… {downloaded // (1024 * 1024)} MB", pct)
+                if cancel_event.is_set():
+                    staged_path.unlink(missing_ok=True)
+                    self.after(0, lambda: finish_download(("cancelled",)))
+                    return
+                if digest.hexdigest() != expected_hash:
+                    raise ValueError("The downloaded update failed its SHA-256 check.")
+                show_progress("Download verified. Preparing a rollback copy…", 100)
+                self.after(0, lambda: finish_download(("ready", str(staged_path))))
+            except Exception as exc:
+                if staged_path:
+                    staged_path.unlink(missing_ok=True)
+                try:
+                    self.after(0, lambda error=str(exc): finish_download(("error", error)))
+                except tk.TclError:
+                    pass
+
+        threading.Thread(target=worker, daemon=True).start()
 
 _INSTANCE_MUTEX = None
 
@@ -3943,8 +4738,32 @@ def allow_single_instance():
     except (AttributeError, OSError, TypeError):
         return True
 
+
+def run_self_test():
+    """A no-window check used by the Windows build workflow and support staff."""
+    version_tuple(APP_VERSION)
+    missing_assets = [name for name in ("DailyFit.ico", "DailyFit.png", "THIRD_PARTY_NOTICES.md",
+                                        "COPYING.LGPL", "PILLOW-LICENSE.txt")
+                      if not resource_path(name).is_file()]
+    if missing_assets:
+        raise RuntimeError("Missing bundled assets: " + ", ".join(missing_assets))
+    for key in ("weekday_schedule", "home_schedule", "weekend_schedule", "holiday_schedule"):
+        parse_schedule(DEFAULTS[key], include_duration=True)
+    suggested_plan_text = " ".join(activity for key in ("weekday_schedule", "home_schedule", "weekend_schedule", "holiday_schedule")
+                                     for line in DEFAULTS[key] for activity in line.split("|", 1)[-1:]).casefold()
+    if "taekwondo" in suggested_plan_text or "exercise" in suggested_plan_text:
+        raise RuntimeError("The suggested starter timetable must not add exercise activities.")
+    if not isinstance(DATA, dict):
+        raise RuntimeError("Saved data did not load as a JSON object.")
+    if not DATA.get("weekday_schedule") or not DATA.get("activities"):
+        raise RuntimeError("Required starter settings are missing.")
+    print(f"DailyFit {APP_VERSION}: startup checks passed; {len(DATA.get('tasks', []))} tasks, "
+          f"{len(DATA.get('notes_entries', []))} notes, and bundled assets available.")
+
 if __name__ == "__main__":
-    if allow_single_instance():
+    if "--self-test" in sys.argv:
+        run_self_test()
+    elif allow_single_instance():
         app = DailyFit()
         app.mainloop()
 

@@ -19,15 +19,34 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Validate version and required assets
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?$') {
+            throw "Release tag must be a semantic version such as v1.2.3."
+          }
+          $required = @("DailyFit.ico", "DailyFit.png", "THIRD_PARTY_NOTICES.md", "COPYING.LGPL", "PILLOW-LICENSE.txt", "DailyFit_Setup.nsi")
+          $missing = $required | Where-Object { -not (Test-Path $_) }
+          if ($missing) { throw "Missing build assets: $($missing -join ', ')" }
+
       - name: Install free build and calendar packages
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
+      - name: Run offline tests and syntax checks
+        run: |
+          python -m py_compile dailyfit.py dailyfit_storage.py dailyfit_study.py
+          python -m unittest discover -s tests -v
+
       - name: Embed release version
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          $version = "${{ github.event.release.tag_name }}".TrimStart("v")
+          $version = $env:RELEASE_TAG -replace '^[vV]', ''
           "APP_VERSION = `"$version`"" | Out-File -FilePath version_info.py -Encoding utf8
           "!define PRODUCT_VERSION `"$version`"" | Out-File -FilePath release_version.nsh -Encoding utf8
 
@@ -57,6 +76,7 @@ jobs:
       - name: Attach EXE and checksum to this GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
         shell: pwsh
         run: |
-          gh release upload "${{ github.event.release.tag_name }}" .\dist\DailyFit.exe .\dist\DailyFit.exe.sha256 .\dist\DailyFit_Setup.exe .\dist\DailyFit_Setup.exe.sha256 --clobber
+          gh release upload "$env:RELEASE_TAG" .\dist\DailyFit.exe .\dist\DailyFit.exe.sha256 .\dist\DailyFit_Setup.exe .\dist\DailyFit_Setup.exe.sha256 --clobber

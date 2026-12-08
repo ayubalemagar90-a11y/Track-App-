@@ -4,7 +4,7 @@ DailyFit is a free Windows routine, study, calendar, and personal-tracking app. 
 
 ## Features
 
-See [FEATURES.md](FEATURES.md) for the exact 50-feature checklist.
+See [FEATURES.md](FEATURES.md) for the existing 50-feature checklist and [ROADMAP-100.md](ROADMAP-100.md) for the full 100-item implementation crosswalk and its scope notes.
 
 - Offline Bikram Sambat month, week, and day calendar views with matching Gregorian dates, Nepali or English labels, tithi, festivals, and holiday markers.
 - Personal calendar events with descriptions, all-day or timed entries, recurrence, reminders, and school-closure or one-day timetable overrides.
@@ -25,6 +25,15 @@ See [FEATURES.md](FEATURES.md) for the exact 50-feature checklist.
 - Export a note as Markdown or text. Task templates and daily/weekly recurring tasks are also included.
 - Dark, light, and ocean themes; 12/24-hour display; configurable week start; quiet hours; and Windows startup option.
 - Automatic daily backups, manual export/restore, data clearing controls, update notes, and release update checks.
+- Study workspace for subjects, chapter completion, exam dates and marks, subject progress, plus today/7-day/month-to-date study summaries.
+- Subject-linked timetable blocks, a lightweight subject-progress chart, editable Ctrl+1…Ctrl+9 page shortcuts, and an optional always-on-top compact study widget.
+- Focus timer presets (15, 25, 45, 60 minutes) with optional subject labels saved into study-session history.
+- Calendar events can be color-coded, duplicated to another date, and exported as CSV.
+- Collapsible sidebar, settings search, all-record local search from Ctrl+K, and Ctrl+1…Ctrl+9 page shortcuts.
+- Built-in help, data-recovery notices, validated backup restore, atomic saves, and a privacy-limited diagnostic report that omits personal text.
+- Update checks ask before downloading/installing, show download progress, allow cancellation, validate version tags and GitHub HTTPS asset hosts, and keep a rollback copy while the new EXE starts.
+
+New clean installs use a study and personal-planner timetable without exercise activities. Existing saved plans are preserved; DailyFit does not rewrite a user's timetable during a data migration.
 
 ## Free Nepali calendar data
 
@@ -32,7 +41,7 @@ The calendar uses `nepdate-core` and `nepdate-patro`, distributed under the MIT 
 
 ## Privacy
 
-Notes, tasks, timetable, habits, calendar events, and personal logs are stored in `%LOCALAPPDATA%\DailyFit\data.json`. The app does not upload them. The updater checks the public GitHub Releases page for DailyFit and downloads a Windows EXE and its SHA-256 checksum when a new version is available. That update check needs an internet connection; everyday planning and the bundled calendar work offline.
+Notes, tasks, timetable, habits, calendar events, and personal logs are stored in `%LOCALAPPDATA%\DailyFit\data.json`. The app does not upload them. The updater checks the public GitHub Releases page for DailyFit and downloads a Windows EXE and its SHA-256 checksum when a new version is available. The checksum detects a damaged download; because both files come from the same release, it does not prove who published them. That update check needs an internet connection; everyday planning and the bundled calendar work offline.
 
 ## Run from source
 
@@ -49,7 +58,7 @@ To build a local Windows EXE:
 py -m PyInstaller --noconfirm --clean --onefile --windowed --name DailyFit --icon DailyFit.ico --collect-all winotify --collect-all pystray --collect-all PIL --collect-all nepdate --collect-all nepdate_patro --add-data "DailyFit.ico;." --add-data "DailyFit.png;." --add-data "THIRD_PARTY_NOTICES.md;." --add-data "COPYING.LGPL;." --add-data "PILLOW-LICENSE.txt;." dailyfit.py
 ```
 
-To package the EXE in the Windows setup installer, install NSIS with `winget install --id NSIS.NSIS`, then from the `work` folder run:
+To package the EXE in the Windows setup installer, install NSIS with `winget install --id NSIS.NSIS`, then from the repository root run:
 
 ```powershell
 & "C:\Program Files (x86)\NSIS\makensis.exe" DailyFit_Setup.nsi
@@ -64,4 +73,17 @@ The published Windows release is a single EXE and does not require Python to be 
 The public repository's GitHub Actions workflow builds the Windows EXE and setup installer when a release is published, then attaches both files with SHA-256 checksums. The installer uses NSIS, which is open source and free to use. The app and its everyday calendar do not require a paid service.
 
 The installed app defaults its update source to `ayubalemagar90-a11y/Track-App-`. It checks at startup and periodically, verifies the downloaded EXE with SHA-256, applies the update, and shows the release notes on restart. Settings lets you check manually or edit the public repository name. Automatic updating requires internet and a public GitHub release; the setup installer is for first install, repair, or choosing install options.
+
+Automatic checks only notify about an update. DailyFit asks before downloading or installing it. The download can be cancelled; the checksum and release version are validated; the running EXE is copied aside and restored if the replacement does not start.
+
+## Tests and build checks
+
+Run the offline tests and syntax checks on Windows with:
+
+```powershell
+py -m py_compile dailyfit.py dailyfit_storage.py dailyfit_study.py
+py -m unittest discover -s tests -v
+```
+
+GitHub Actions runs these checks on pushes and pull requests, builds the EXE and installer, and smoke-tests both using the no-window `--self-test` mode.
 
